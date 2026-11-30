@@ -92,7 +92,27 @@ const (
 	propagatedVolumeMount = "201 100 253:0 / /schelk rw,noatime master:2 - ext4 /dev/mapper/bench_era rw"
 	// overVolumeMount is a bind of a host directory stacked on the volume.
 	overVolumeMount = "300 201 8:1 /other /schelk rw,relatime - ext4 /dev/sda1 rw"
+	// dmNodeVolumeMount is the volume with its source spelled as the dm node.
+	dmNodeVolumeMount = "200 1 253:0 / /schelk rw,noatime shared:2 - ext4 /dev/dm-0 rw"
+	// spoofedSourceMount names the volume's /dev/mapper path as its source but
+	// is a filesystem on a plain disk partition, not the dm-era device.
+	spoofedSourceMount = "200 1 8:2 / /schelk rw,relatime shared:2 - ext4 /dev/mapper/bench_era rw"
+	// otherDMVolumeMount is the whole filesystem of another dm device.
+	otherDMVolumeMount = "200 1 253:2 / /schelk rw,noatime shared:2 - ext4 /dev/mapper/other_era rw"
 )
+
+// fakeDMNames is the device-mapper name that sysfs reports for each device
+// number; any other device is not a dm device.
+var fakeDMNames = map[string]string{"253:0": "bench_era", "253:1": "my_era", "253:2": "other_era"}
+
+func fakeDMName(majMin string) (string, error) {
+	name, ok := fakeDMNames[majMin]
+	if !ok {
+		return "", fmt.Errorf("device %s: %w", majMin, os.ErrNotExist)
+	}
+
+	return name, nil
+}
 
 func mountTable(lines ...string) string {
 	return strings.Join(lines, "\n") + "\n"
@@ -142,6 +162,7 @@ func (f *fakeSchelkHost) mounter() *schelkMounter {
 
 			return parseMountInfo(v.mounts), nil
 		},
+		dmName: fakeDMName,
 		mount: func(context.Context) error {
 			f.mountCalls++
 
@@ -185,6 +206,20 @@ func TestEnsureSchelkMounted(t *testing.T) {
 		{
 			name:   "mounted and propagated over the base bind does not mount",
 			before: schelkView{state: mounted, mounts: mountTable(rootMount, baseBindMount, propagatedVolumeMount)},
+		},
+		{
+			name:   "mounted volume spelled as the dm node does not mount",
+			before: schelkView{state: mounted, mounts: mountTable(rootMount, dmNodeVolumeMount)},
+		},
+		{
+			name:    "mounted but a non-dm filesystem claims the volume's source is inconsistent",
+			before:  schelkView{state: mounted, mounts: mountTable(rootMount, spoofedSourceMount)},
+			wantErr: "full-recover",
+		},
+		{
+			name:    "mounted but another dm device is visible is inconsistent",
+			before:  schelkView{state: mounted, mounts: mountTable(rootMount, otherDMVolumeMount)},
+			wantErr: "full-recover",
 		},
 		{
 			name:    "mounted but only the base bind is visible is inconsistent",
@@ -281,6 +316,26 @@ func TestSchelkRestoreVerification(t *testing.T) {
 			before:           schelkView{state: unmounted, mounts: mountTable(rootMount, baseBindMount)},
 			after:            schelkView{state: mounted, mounts: mountTable(rootMount, baseBindMount, propagatedVolumeMount)},
 			wantRestoreCalls: 1,
+		},
+		{
+			name:             "restored volume spelled as the dm node",
+			before:           schelkView{state: unmounted, mounts: mountTable(rootMount)},
+			after:            schelkView{state: mounted, mounts: mountTable(rootMount, dmNodeVolumeMount)},
+			wantRestoreCalls: 1,
+		},
+		{
+			name:             "another dm device visible after restore",
+			before:           schelkView{state: unmounted, mounts: mountTable(rootMount)},
+			after:            schelkView{state: mounted, mounts: mountTable(rootMount, otherDMVolumeMount)},
+			wantRestoreCalls: 1,
+			wantErr:          "reported success",
+		},
+		{
+			name:             "non-dm filesystem with the volume's source text after restore",
+			before:           schelkView{state: unmounted, mounts: mountTable(rootMount)},
+			after:            schelkView{state: mounted, mounts: mountTable(rootMount, spoofedSourceMount)},
+			wantRestoreCalls: 1,
+			wantErr:          "reported success",
 		},
 		{
 			name:             "dirty mounted volume restored in place",
@@ -441,31 +496,47 @@ func TestIsSchelkVolume(t *testing.T) {
 		want  bool
 	}{
 		{
-			name:  "dm-era filesystem of the default device",
+			name:  "whole filesystem of the default dm device",
 			state: defaultName,
-			mount: &mountInfoEntry{Root: "/", MountPoint: "/schelk", Source: "/dev/mapper/bench_era"},
+			mount: &mountInfoEntry{MajMin: "253:0", Root: "/", Source: "/dev/mapper/bench_era"},
 			want:  true,
 		},
 		{
-			name:  "dm-era filesystem of a named device",
-			state: customName,
-			mount: &mountInfoEntry{Root: "/", MountPoint: "/schelk", Source: "/dev/mapper/my_era"},
+			name:  "dm node spelling of the source",
+			state: defaultName,
+			mount: &mountInfoEntry{MajMin: "253:0", Root: "/", Source: "/dev/dm-0"},
 			want:  true,
+		},
+		{
+			name:  "whole filesystem of a named dm device",
+			state: customName,
+			mount: &mountInfoEntry{MajMin: "253:1", Root: "/", Source: "/dev/dm-1"},
+			want:  true,
+		},
+		{
+			name:  "source text of the volume on a non-dm device",
+			state: defaultName,
+			mount: &mountInfoEntry{MajMin: "8:2", Root: "/", Source: "/dev/mapper/bench_era"},
+		},
+		{
+			name:  "source text of the volume on another dm device",
+			state: defaultName,
+			mount: &mountInfoEntry{MajMin: "253:2", Root: "/", Source: "/dev/mapper/bench_era"},
+		},
+		{
+			name:  "another dm device",
+			state: customName,
+			mount: &mountInfoEntry{MajMin: "253:0", Root: "/", Source: "/dev/mapper/bench_era"},
 		},
 		{
 			name:  "bind of the bare mount-point directory",
 			state: defaultName,
-			mount: &mountInfoEntry{Root: "/schelk", MountPoint: "/schelk", Source: "/dev/sda1"},
+			mount: &mountInfoEntry{MajMin: "8:1", Root: "/schelk", Source: "/dev/sda1"},
 		},
 		{
 			name:  "bind of a directory inside the volume",
 			state: defaultName,
-			mount: &mountInfoEntry{Root: "/tier", MountPoint: "/schelk", Source: "/dev/mapper/bench_era"},
-		},
-		{
-			name:  "another dm-era device",
-			state: customName,
-			mount: &mountInfoEntry{Root: "/", MountPoint: "/schelk", Source: "/dev/mapper/bench_era"},
+			mount: &mountInfoEntry{MajMin: "253:0", Root: "/tier", Source: "/dev/mapper/bench_era"},
 		},
 		{
 			name:  "nothing mounted",
@@ -473,11 +544,39 @@ func TestIsSchelkVolume(t *testing.T) {
 		},
 	}
 
+	m := (&fakeSchelkHost{}).mounter()
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, isSchelkVolume(tt.state, tt.mount))
+			assert.Equal(t, tt.want, m.isSchelkVolume(tt.state, tt.mount))
 		})
 	}
+}
+
+func TestIsSchelkVolume_UnreadableSysfsFailsClosed(t *testing.T) {
+	m := (&fakeSchelkHost{}).mounter()
+	m.dmName = func(string) (string, error) { return "", errors.New("sysfs not mounted") }
+
+	volume := &mountInfoEntry{MajMin: "253:0", Root: "/", Source: "/dev/mapper/bench_era"}
+	assert.False(t, m.isSchelkVolume(&SchelkState{MountPoint: "/schelk"}, volume))
+}
+
+func TestReadDMName(t *testing.T) {
+	sysfs := t.TempDir()
+	dmDir := filepath.Join(sysfs, "dev", "block", "253:0", "dm")
+	require.NoError(t, os.MkdirAll(dmDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dmDir, "name"), []byte("bench_era\n"), 0o600))
+	require.NoError(t, os.MkdirAll(filepath.Join(sysfs, "dev", "block", "8:1"), 0o755))
+
+	name, err := readDMName(sysfs, "253:0")
+	require.NoError(t, err)
+	assert.Equal(t, "bench_era", name)
+
+	_, err = readDMName(sysfs, "8:1")
+	require.Error(t, err, "a device without dm/name is not a dm device")
+
+	_, err = readDMName(sysfs, "../../etc")
+	require.Error(t, err, "only a major:minor device number is looked up")
 }
 
 func TestReadSchelkState_DMEraName(t *testing.T) {
@@ -487,14 +586,14 @@ func TestReadSchelkState_DMEraName(t *testing.T) {
 
 	state, err := ReadSchelkState(path)
 	require.NoError(t, err)
-	assert.Equal(t, "/dev/mapper/my_era", state.devicePath())
+	assert.Equal(t, "my_era", state.dmEraName())
 
 	// State files that predate dm_era_name use schelk's default device name.
 	writeSchelkState(t, "/schelk")
 
 	state, err = ReadSchelkState(SchelkStatePath())
 	require.NoError(t, err)
-	assert.Equal(t, "/dev/mapper/bench_era", state.devicePath())
+	assert.Equal(t, "bench_era", state.dmEraName())
 }
 
 func TestRestoreSchelk_NoMountPoint(t *testing.T) {

@@ -14,6 +14,10 @@ type mountInfoEntry struct {
 	// stacked on another at the same mount point has the lower one as parent.
 	ID       string
 	ParentID string
+	// MajMin is the "major:minor" number of the device that holds the
+	// filesystem. It identifies the device; Source is only how the mount
+	// named it.
+	MajMin string
 	// Root is the directory of the source filesystem that the mount shows:
 	// "/" for a whole filesystem, the directory for a bind of a directory.
 	Root       string
@@ -61,6 +65,7 @@ func parseMountInfo(data string) []mountInfoEntry {
 		entries = append(entries, mountInfoEntry{
 			ID:         fields[0],
 			ParentID:   fields[1],
+			MajMin:     fields[2],
 			Root:       mountInfoUnescaper.Replace(fields[3]),
 			MountPoint: mountInfoUnescaper.Replace(fields[4]),
 			FSType:     fields[sep+1],

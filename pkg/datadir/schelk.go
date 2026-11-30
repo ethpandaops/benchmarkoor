@@ -39,12 +39,18 @@ const DefaultSchelkBinary = "schelk"
 // var (not const) so tests can shorten it.
 var SchelkGracePeriod = 60 * time.Second
 
-// SchelkMountInfoPath is the mount table that EnsureSchelkMounted reads to
-// see which filesystem the schelk mount point shows: the mounts of this
-// process's mount namespace.
+// SchelkMountInfoPath is the mount table that the schelk mount and restore
+// checks read to see which filesystem the schelk mount point shows: the
+// mounts of this process's mount namespace.
 //
 // var (not const) so tests in other packages can point it at a fixture.
 var SchelkMountInfoPath = "/proc/self/mountinfo"
+
+// SchelkSysfsPath is the sysfs mount that the schelk mount and restore checks
+// read to find the device-mapper name of the device that a mount is on.
+//
+// var (not const) so tests in other packages can point it at a fixture.
+var SchelkSysfsPath = "/sys"
 
 // SchelkBinary returns the schelk executable path: SchelkBinaryEnv if
 // set, otherwise the unqualified binary name (resolved via PATH).
@@ -168,32 +174,31 @@ type SchelkState struct {
 // state file names none.
 const defaultSchelkDMEraName = "bench_era"
 
-// devicePath returns the device that schelk mounts at MountPoint. schelk
-// always mounts the dm-era device by its /dev/mapper path.
-func (s *SchelkState) devicePath() string {
-	name := s.DMEraName
-	if name == "" {
-		name = defaultSchelkDMEraName
+// dmEraName returns the name of the dm-era device that schelk mounts at
+// MountPoint, defaulting as schelk does for state files without one.
+func (s *SchelkState) dmEraName() string {
+	if s.DMEraName == "" {
+		return defaultSchelkDMEraName
 	}
 
-	return "/dev/mapper/" + name
+	return s.DMEraName
 }
 
-// isSchelkVolume reports whether mount m is the schelk volume of state: the
-// whole filesystem of its dm-era device. Any other mount at the mount point
-// does not count, notably a bind of the bare mount-point directory such as
-// the one a container needs for schelk's mount to propagate into it.
-func isSchelkVolume(state *SchelkState, m *mountInfoEntry) bool {
-	return m != nil && m.Source == state.devicePath() && m.Root == "/"
-}
-
-// describeMount names the filesystem that mount m shows, for error messages.
-func describeMount(m *mountInfoEntry) string {
-	if m == nil {
-		return "no mount"
+// readDMName returns the device-mapper name that sysfs reports for the block
+// device majMin ("major:minor"). It fails for a device that is not a dm device.
+func readDMName(sysfs, majMin string) (string, error) {
+	var major, minor uint32
+	if _, err := fmt.Sscanf(majMin, "%d:%d", &major, &minor); err != nil ||
+		fmt.Sprintf("%d:%d", major, minor) != majMin {
+		return "", fmt.Errorf("invalid device number %q", majMin)
 	}
 
-	return fmt.Sprintf("%s %s (root %s)", m.FSType, m.Source, m.Root)
+	data, err := os.ReadFile(filepath.Join(sysfs, "dev", "block", majMin, "dm", "name"))
+	if err != nil {
+		return "", fmt.Errorf("reading dm name of device %s: %w", majMin, err)
+	}
+
+	return strings.TrimSpace(string(data)), nil
 }
 
 type schelkProvider struct {
@@ -377,8 +382,10 @@ type schelkMounter struct {
 	statePath  string
 	readState  func() (*SchelkState, error)
 	readMounts func() ([]mountInfoEntry, error)
-	mount      func(ctx context.Context) error
-	restore    func(ctx context.Context) error
+	// dmName returns the device-mapper name of a "major:minor" device.
+	dmName  func(majMin string) (string, error)
+	mount   func(ctx context.Context) error
+	restore func(ctx context.Context) error
 }
 
 // newSchelkMounter returns a schelkMounter for the configured schelk binary,
@@ -387,12 +394,14 @@ func newSchelkMounter(log logrus.FieldLogger) *schelkMounter {
 	bin := SchelkBinary()
 	statePath := SchelkStatePath()
 	mountInfoPath := SchelkMountInfoPath
+	sysfsPath := SchelkSysfsPath
 
 	return &schelkMounter{
 		bin:        bin,
 		statePath:  statePath,
 		readState:  func() (*SchelkState, error) { return ReadSchelkState(statePath) },
 		readMounts: func() ([]mountInfoEntry, error) { return readMountInfo(mountInfoPath) },
+		dmName:     func(majMin string) (string, error) { return readDMName(sysfsPath, majMin) },
 		mount: func(ctx context.Context) error {
 			return mountWaitingForLock(ctx, log, bin, schelkLockPollWait)
 		},
@@ -428,15 +437,15 @@ func (m *schelkMounter) ensureMounted(ctx context.Context) error {
 			return err
 		}
 
-		if !isSchelkVolume(state, visible) {
+		if !m.isSchelkVolume(state, visible) {
 			// schelk state says mounted but the kernel disagrees — typically a
 			// crash or interrupted recover left dm-era and state out of sync.
 			// `schelk mount` will refuse ("Volume is already mounted"); only
 			// `schelk full-recover` can re-establish a consistent baseline.
 			return fmt.Errorf(
-				"schelk state at %q says is_mounted=true but %q shows %s, not %s "+
+				"schelk state at %q says is_mounted=true but %q shows %s, not dm-era device %q "+
 					"(inconsistent, likely from a prior crash) — run `%s full-recover` to reset, then retry",
-				m.statePath, state.MountPoint, describeMount(visible), state.devicePath(), m.bin,
+				m.statePath, state.MountPoint, m.describeMount(visible), state.dmEraName(), m.bin,
 			)
 		}
 
@@ -468,12 +477,12 @@ func (m *schelkMounter) verifyVisible(verb string) error {
 		return err
 	}
 
-	if !state.IsMounted || !isSchelkVolume(state, visible) {
+	if !state.IsMounted || !m.isSchelkVolume(state, visible) {
 		return fmt.Errorf(
 			"`%s %s` reported success but the schelk volume is not visible: state is_mounted=%t, "+
-				"%q shows %s, want %s (when benchmarkoor runs in a container, schelk's mount must "+
-				"propagate into it, e.g. through an rslave bind of %q)",
-			m.bin, verb, state.IsMounted, state.MountPoint, describeMount(visible), state.devicePath(),
+				"%q shows %s, want dm-era device %q (when benchmarkoor runs in a container, schelk's "+
+				"mount must propagate into it, e.g. through an rslave bind of %q)",
+			m.bin, verb, state.IsMounted, state.MountPoint, m.describeMount(visible), state.dmEraName(),
 			state.MountPoint,
 		)
 	}
@@ -489,6 +498,41 @@ func (m *schelkMounter) visibleMount(mountPoint string) (*mountInfoEntry, error)
 	}
 
 	return topMountAt(mounts, filepath.Clean(mountPoint)), nil
+}
+
+// isSchelkVolume reports whether mount v is the schelk volume of state: the
+// whole filesystem of the dm-era device, identified by v's device number,
+// whose device-mapper name must be state's dm_era_name. The mount's source
+// text is not trusted, since the same device can be named /dev/mapper/<name>
+// or /dev/dm-N. Any other mount at the mount point does not count, notably a
+// bind of the bare mount-point directory such as the one a container needs
+// for schelk's mount to propagate into it. A device whose dm name cannot be
+// read is not the volume.
+func (m *schelkMounter) isSchelkVolume(state *SchelkState, v *mountInfoEntry) bool {
+	if v == nil || v.Root != "/" {
+		return false
+	}
+
+	name, err := m.dmName(v.MajMin)
+
+	return err == nil && name == state.dmEraName()
+}
+
+// describeMount names the filesystem that mount v shows and the device it is
+// on, for error messages.
+func (m *schelkMounter) describeMount(v *mountInfoEntry) string {
+	if v == nil {
+		return "no mount"
+	}
+
+	name, err := m.dmName(v.MajMin)
+
+	device := fmt.Sprintf("dm device %q", name)
+	if err != nil {
+		device = fmt.Sprintf("no dm name: %v", err)
+	}
+
+	return fmt.Sprintf("%s %s (device %s, %s, root %s)", v.FSType, v.Source, v.MajMin, device, v.Root)
 }
 
 // SchelkLockWait bounds how long EnsureSchelkMounted waits for another schelk

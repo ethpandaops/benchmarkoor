@@ -16,7 +16,7 @@ func TestParseMountInfo(t *testing.T) {
 			name: "bind of a directory with one optional field",
 			data: "100 1 8:1 /schelk /schelk rw,relatime master:1 - ext4 /dev/sda1 rw\n",
 			want: []mountInfoEntry{{
-				ID: "100", ParentID: "1", Root: "/schelk", MountPoint: "/schelk",
+				ID: "100", ParentID: "1", MajMin: "8:1", Root: "/schelk", MountPoint: "/schelk",
 				FSType: "ext4", Source: "/dev/sda1",
 			}},
 		},
@@ -24,7 +24,7 @@ func TestParseMountInfo(t *testing.T) {
 			name: "whole filesystem with no optional fields",
 			data: "201 100 253:0 / /schelk rw,noatime - ext4 /dev/mapper/bench_era rw\n",
 			want: []mountInfoEntry{{
-				ID: "201", ParentID: "100", Root: "/", MountPoint: "/schelk",
+				ID: "201", ParentID: "100", MajMin: "253:0", Root: "/", MountPoint: "/schelk",
 				FSType: "ext4", Source: "/dev/mapper/bench_era",
 			}},
 		},
@@ -32,7 +32,7 @@ func TestParseMountInfo(t *testing.T) {
 			name: "several optional fields",
 			data: "36 35 98:0 /mnt1 /mnt2 rw,noatime shared:1 master:2 - ext3 /dev/root rw,errors=continue\n",
 			want: []mountInfoEntry{{
-				ID: "36", ParentID: "35", Root: "/mnt1", MountPoint: "/mnt2",
+				ID: "36", ParentID: "35", MajMin: "98:0", Root: "/mnt1", MountPoint: "/mnt2",
 				FSType: "ext3", Source: "/dev/root",
 			}},
 		},
@@ -40,7 +40,7 @@ func TestParseMountInfo(t *testing.T) {
 			name: "octal escapes are decoded",
 			data: `40 1 8:1 /a\040b /mnt/a\040b\011c\134d\043e rw - ext4 /dev/sda1 rw` + "\n",
 			want: []mountInfoEntry{{
-				ID: "40", ParentID: "1", Root: "/a b", MountPoint: "/mnt/a b\tc\\d#e",
+				ID: "40", ParentID: "1", MajMin: "8:1", Root: "/a b", MountPoint: "/mnt/a b\tc\\d#e",
 				FSType: "ext4", Source: "/dev/sda1",
 			}},
 		},
@@ -52,7 +52,7 @@ func TestParseMountInfo(t *testing.T) {
 				"\n" +
 				"1 0 8:1 / / rw shared:1 - ext4 /dev/sda1 rw",
 			want: []mountInfoEntry{{
-				ID: "1", ParentID: "0", Root: "/", MountPoint: "/",
+				ID: "1", ParentID: "0", MajMin: "8:1", Root: "/", MountPoint: "/",
 				FSType: "ext4", Source: "/dev/sda1",
 			}},
 		},

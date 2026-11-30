@@ -2874,17 +2874,23 @@ func TestValidateDataDirMethods_SchelkBinary(t *testing.T) {
 	)
 
 	// stageMountTable points the mount table that schelk validation reads at
-	// a fixture with the given lines and returns its path.
+	// a fixture with the given lines and returns its path. It also stages a
+	// sysfs in which device 253:0 is the dm-era device "bench_era".
 	stageMountTable := func(t *testing.T, lines ...string) string {
 		t.Helper()
 
 		path := filepath.Join(t.TempDir(), "mountinfo")
 		require.NoError(t, os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600))
 
-		prev := datadir.SchelkMountInfoPath
-		datadir.SchelkMountInfoPath = path
+		sysfs := t.TempDir()
+		dmDir := filepath.Join(sysfs, "dev", "block", "253:0", "dm")
+		require.NoError(t, os.MkdirAll(dmDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dmDir, "name"), []byte("bench_era\n"), 0o600))
 
-		t.Cleanup(func() { datadir.SchelkMountInfoPath = prev })
+		prevMountInfo, prevSysfs := datadir.SchelkMountInfoPath, datadir.SchelkSysfsPath
+		datadir.SchelkMountInfoPath, datadir.SchelkSysfsPath = path, sysfs
+
+		t.Cleanup(func() { datadir.SchelkMountInfoPath, datadir.SchelkSysfsPath = prevMountInfo, prevSysfs })
 
 		return path
 	}
