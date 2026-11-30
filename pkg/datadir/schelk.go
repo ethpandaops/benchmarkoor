@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -318,9 +319,39 @@ func SchelkDir(outputDir string) (mountPoint string, isSchelk bool, err error) {
 // `schelk mount` when it is not. It errors when schelk's recorded state and the
 // kernel disagree (a crash artefact that only `schelk full-recover` resolves).
 func EnsureSchelkMounted(ctx context.Context, log logrus.FieldLogger) error {
-	bin := SchelkBinary()
+	return newSchelkMounter(log).ensureMounted(ctx)
+}
 
-	state, err := ReadSchelkState(SchelkStatePath())
+// schelkMounter holds what EnsureSchelkMounted reads and runs: schelk's state,
+// the mount table and `schelk mount`. Tests replace them to run without root,
+// a schelk install or real mounts.
+type schelkMounter struct {
+	bin        string
+	statePath  string
+	readState  func() (*SchelkState, error)
+	readMounts func() ([]mountInfoEntry, error)
+	mount      func(ctx context.Context) error
+}
+
+// newSchelkMounter returns a schelkMounter for the configured schelk binary,
+// state file and this process's mount namespace.
+func newSchelkMounter(log logrus.FieldLogger) *schelkMounter {
+	bin := SchelkBinary()
+	statePath := SchelkStatePath()
+
+	return &schelkMounter{
+		bin:        bin,
+		statePath:  statePath,
+		readState:  func() (*SchelkState, error) { return ReadSchelkState(statePath) },
+		readMounts: func() ([]mountInfoEntry, error) { return readMountInfo(selfMountInfoPath) },
+		mount: func(ctx context.Context) error {
+			return mountWaitingForLock(ctx, log, bin, schelkLockPollWait)
+		},
+	}
+}
+
+func (m *schelkMounter) ensureMounted(ctx context.Context) error {
+	state, err := m.readState()
 	if err != nil {
 		return err
 	}
@@ -329,10 +360,14 @@ func EnsureSchelkMounted(ctx context.Context, log logrus.FieldLogger) error {
 		return fmt.Errorf("schelk state has no mount_point — run `schelk init-new` or `schelk init-from` first")
 	}
 
-	mounted, err := IsMountedAt(state.MountPoint)
+	mounts, err := m.readMounts()
 	if err != nil {
 		return fmt.Errorf("checking mount status: %w", err)
 	}
+
+	mounted := slices.ContainsFunc(mounts, func(e mountInfoEntry) bool {
+		return e.MountPoint == state.MountPoint
+	})
 
 	switch {
 	case state.IsMounted && !mounted:
@@ -343,10 +378,10 @@ func EnsureSchelkMounted(ctx context.Context, log logrus.FieldLogger) error {
 		return fmt.Errorf(
 			"schelk state at %q says is_mounted=true but %q is not in /proc/mounts "+
 				"(inconsistent, likely from a prior crash) — run `%s full-recover` to reset, then retry",
-			SchelkStatePath(), state.MountPoint, bin,
+			m.statePath, state.MountPoint, m.bin,
 		)
 	case !mounted:
-		if err := mountWaitingForLock(ctx, log, bin, schelkLockPollWait); err != nil {
+		if err := m.mount(ctx); err != nil {
 			return err
 		}
 	}
