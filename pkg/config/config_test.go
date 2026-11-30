@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -2865,13 +2866,20 @@ func TestValidateDataDirMethods_SchelkBinary(t *testing.T) {
 		return statePath
 	}
 
-	// Mount table lines: the root filesystem, a container's bind of the bare
-	// /schelk directory, and schelk's dm-era volume at /schelk.
+	// Mount table lines: the root filesystem and schelk's dm-era volume at
+	// /schelk.
 	const (
-		rootMount     = "1 0 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw"
-		baseBindMount = "100 1 8:1 /schelk /schelk rw,relatime master:1 - ext4 /dev/sda1 rw"
-		volumeMount   = "201 100 253:0 / /schelk rw,noatime master:2 - ext4 /dev/mapper/bench_era rw"
+		rootMount   = "1 0 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw"
+		volumeMount = "201 100 253:0 / /schelk rw,noatime master:2 - ext4 /dev/mapper/bench_era rw"
 	)
+
+	// mountLine formats a mountinfo line, escaping its paths like the kernel.
+	mountLine := func(id, parentID, majMin, root, mountPoint, source string) string {
+		esc := strings.NewReplacer(" ", `\040`, "\t", `\011`, "\n", `\012`, `\`, `\134`, "#", `\043`)
+
+		return fmt.Sprintf("%s %s %s %s %s rw,relatime - ext4 %s rw",
+			id, parentID, majMin, esc.Replace(root), esc.Replace(mountPoint), source)
+	}
 
 	// stageMountTable points the mount table that schelk validation reads at
 	// a fixture with the given lines and returns its path. It also stages a
@@ -2904,26 +2912,61 @@ func TestValidateDataDirMethods_SchelkBinary(t *testing.T) {
 		stageMountTable(t, rootMount, volumeMount)
 	}
 
-	// stageSchelkMountShim installs a `schelk` shim that logs its arguments
-	// and, on `mount`, does what schelk does: records is_mounted=true in the
-	// state file and mounts the volume at /schelk. It returns the log path.
-	stageSchelkMountShim := func(t *testing.T, statePath, mountInfoPath string) string {
+	// stageUnmountedSchelk stages schelk unmounted at a fresh, empty
+	// mount-point directory, with a container's bind of that bare directory
+	// on it when baseBind is set, and a `schelk` shim that logs its arguments.
+	// On `mount` the shim records is_mounted=true and, when propagates is set,
+	// publishes the volume in the mount table and creates the volume's data
+	// directory. It returns that directory, which is the source_dir to
+	// configure, and the shim's log.
+	stageUnmountedSchelk := func(t *testing.T, baseBind, propagates bool) (sourceDir, logFile string) {
 		t.Helper()
 
-		binDir := t.TempDir()
-		logFile := filepath.Join(binDir, "calls.log")
+		mountPoint := filepath.Join(t.TempDir(), "schelk")
+		require.NoError(t, os.Mkdir(mountPoint, 0o755))
+
+		sourceDir = filepath.Join(mountPoint, "data")
+
+		before, volumeParent := []string{rootMount}, "1"
+		if baseBind {
+			before = append(before, mountLine("100", "1", "8:1", mountPoint, mountPoint, "/dev/sda1"))
+			volumeParent = "100"
+		}
+
+		after, makeSource := before, ""
+		if propagates {
+			after = append(slices.Clone(before),
+				mountLine("201", volumeParent, "253:0", "/", mountPoint, "/dev/mapper/bench_era"))
+			makeSource = fmt.Sprintf("mkdir -p %q", sourceDir)
+		}
+
+		statePath := stageSchelkState(t, mountPoint, false)
+		mountInfoPath := stageMountTable(t, before...)
+
+		dir := t.TempDir()
+		stateAfter := filepath.Join(dir, "state.json")
+		mountInfoAfter := filepath.Join(dir, "mountinfo")
+		body := fmt.Sprintf(`{"mount_point":%q,"is_mounted":true}`, mountPoint)
+		require.NoError(t, os.WriteFile(stateAfter, []byte(body), 0o600))
+		require.NoError(t, os.WriteFile(mountInfoAfter, []byte(strings.Join(after, "\n")+"\n"), 0o600))
+
+		logFile = filepath.Join(dir, "calls.log")
 		script := fmt.Sprintf(`#!/bin/sh
+export PATH=%q
 echo "$@" >> %q
 if [ "$1" = mount ]; then
-  echo '{"mount_point":"/schelk","is_mounted":true}' > %q
-  echo '%s' >> %q
+  cp %q %q
+  cp %q %q
+  %s
 fi
 exit 0
-`, logFile, statePath, volumeMount, mountInfoPath)
+`, os.Getenv("PATH"), logFile, stateAfter, statePath, mountInfoAfter, mountInfoPath, makeSource)
+
+		binDir := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(binDir, "schelk"), []byte(script), 0o755))
 		t.Setenv("PATH", binDir)
 
-		return logFile
+		return sourceDir, logFile
 	}
 
 	// stageSchelkBin installs a no-op `schelk` shim on PATH so the binary
@@ -3037,33 +3080,45 @@ exit 0
 		assert.Contains(t, err.Error(), "full-recover")
 	})
 
-	t.Run("not-mounted state triggers schelk mount call", func(t *testing.T) {
-		// State says unmounted and nothing is mounted at the mount point. The
-		// shim records its args so we can confirm one `schelk mount -y`.
-		statePath := stageSchelkState(t, "/schelk", false)
-		logFile := stageSchelkMountShim(t, statePath, stageMountTable(t, rootMount))
+	// While schelk is unmounted, source_dir does not exist: it lives on the
+	// volume. Validation must run one `schelk mount -y` and confirm the volume
+	// is visible before it checks source_dir. A container that gets schelk's
+	// mount through an rslave bind lists that bind at the mount point while
+	// schelk is unmounted; it is not the volume.
+	t.Run("not-mounted state mounts before checking source_dir", func(t *testing.T) {
+		tests := []struct {
+			name                 string
+			baseBind, propagates bool
+			wantErr              string
+		}{
+			{name: "nothing at the mount point", propagates: true},
+			{name: "container base bind at the mount point", baseBind: true, propagates: true},
+			{name: "mount does not reach this namespace", baseBind: true, wantErr: "reported success"},
+		}
 
-		cfg := mkCfg("schelk", validDir)
-		require.NoError(t, cfg.validateDataDirMethods(ValidateOpts{}))
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				sourceDir, logFile := stageUnmountedSchelk(t, tt.baseBind, tt.propagates)
+				require.NoDirExists(t, sourceDir, "source_dir must exist only on the mounted volume")
 
-		logged, err := os.ReadFile(logFile)
-		require.NoError(t, err)
-		assert.Equal(t, "mount -y\n", string(logged))
-	})
+				cfg := mkCfg("schelk", sourceDir)
+				err := cfg.validateDataDirMethods(ValidateOpts{})
 
-	t.Run("not-mounted state mounts over a container base bind", func(t *testing.T) {
-		// A container that gets schelk's mount through an rslave bind lists
-		// that bind at the mount point while schelk is unmounted. It is not
-		// the volume, so validation must still run `schelk mount -y`.
-		statePath := stageSchelkState(t, "/schelk", false)
-		logFile := stageSchelkMountShim(t, statePath, stageMountTable(t, rootMount, baseBindMount))
+				if tt.wantErr == "" {
+					assert.NoError(t, err)
+					assert.DirExists(t, sourceDir)
+				} else if assert.Error(t, err) {
+					assert.Contains(t, err.Error(), tt.wantErr)
+					assert.NotContains(t, err.Error(), "does not exist",
+						"the volume check must fail before source_dir is checked")
+					assert.NoDirExists(t, sourceDir)
+				}
 
-		cfg := mkCfg("schelk", validDir)
-		require.NoError(t, cfg.validateDataDirMethods(ValidateOpts{}))
-
-		logged, err := os.ReadFile(logFile)
-		require.NoError(t, err)
-		assert.Equal(t, "mount -y\n", string(logged))
+				logged, readErr := os.ReadFile(logFile)
+				require.NoError(t, readErr, "schelk was never called")
+				assert.Equal(t, "mount -y\n", string(logged))
+			})
+		}
 	})
 }
 
