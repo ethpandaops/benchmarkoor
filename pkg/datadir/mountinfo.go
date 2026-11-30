@@ -7,9 +7,6 @@ import (
 	"strings"
 )
 
-// selfMountInfoPath lists the mounts in this process's mount namespace.
-const selfMountInfoPath = "/proc/self/mountinfo"
-
 // mountInfoEntry is the part of one /proc/<pid>/mountinfo line that tells
 // which filesystem a mount shows at its mount point.
 type mountInfoEntry struct {
@@ -48,7 +45,7 @@ func readMountInfo(path string) ([]mountInfoEntry, error) {
 // The optional fields after the mount options end at the "-" separator.
 // Malformed lines are skipped.
 func parseMountInfo(data string) []mountInfoEntry {
-	var entries []mountInfoEntry
+	entries := make([]mountInfoEntry, 0, strings.Count(data, "\n")+1)
 
 	for line := range strings.Lines(data) {
 		fields := strings.Fields(line)
@@ -72,4 +69,27 @@ func parseMountInfo(data string) []mountInfoEntry {
 	}
 
 	return entries
+}
+
+// topMountAt returns the mount that is visible at mountPoint, or nil when
+// nothing is mounted there. Mounts can stack on one mount point, e.g. a
+// filesystem propagated over a container's bind of the bare directory. The
+// visible one is the mount that no other mount at that point is attached to.
+func topMountAt(entries []mountInfoEntry, mountPoint string) *mountInfoEntry {
+	var top *mountInfoEntry
+
+	for i := range entries {
+		if entries[i].MountPoint == mountPoint && !coveredAt(entries, &entries[i]) {
+			top = &entries[i]
+		}
+	}
+
+	return top
+}
+
+// coveredAt reports whether another mount is stacked on m at its mount point.
+func coveredAt(entries []mountInfoEntry, m *mountInfoEntry) bool {
+	return slices.ContainsFunc(entries, func(e mountInfoEntry) bool {
+		return e.MountPoint == m.MountPoint && e.ParentID == m.ID && e.ID != m.ID
+	})
 }

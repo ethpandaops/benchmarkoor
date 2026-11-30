@@ -2,9 +2,11 @@ package datadir
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -76,6 +78,238 @@ func TestEnsureSchelkMounted_NoMountPoint(t *testing.T) {
 	err := EnsureSchelkMounted(context.Background(), nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no mount_point")
+}
+
+// Mount table fixtures. The base bind is a container's bind of the bare
+// /schelk directory from the host root filesystem, which the container needs
+// so that schelk's later mount propagates in. The volume lines are schelk's
+// dm-era filesystem: mounted on the host, or propagated over the base bind.
+const (
+	rootMount             = "1 0 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw"
+	baseBindMount         = "100 1 8:1 /schelk /schelk rw,relatime master:1 - ext4 /dev/sda1 rw"
+	hostVolumeMount       = "200 1 253:0 / /schelk rw,noatime shared:2 - ext4 /dev/mapper/bench_era rw"
+	propagatedVolumeMount = "201 100 253:0 / /schelk rw,noatime master:2 - ext4 /dev/mapper/bench_era rw"
+)
+
+func mountTable(lines ...string) string {
+	return strings.Join(lines, "\n") + "\n"
+}
+
+// schelkView is what schelk's state file and the mount table show.
+type schelkView struct {
+	state     *SchelkState
+	stateErr  error
+	mounts    string
+	mountsErr error
+}
+
+// fakeSchelkHost stands in for schelk and the kernel: it serves the before
+// view until `schelk mount` runs, and the after view from then on.
+type fakeSchelkHost struct {
+	before, after schelkView
+	mountErr      error
+	mountCalls    int
+}
+
+func (f *fakeSchelkHost) view() schelkView {
+	if f.mountCalls > 0 {
+		return f.after
+	}
+
+	return f.before
+}
+
+func (f *fakeSchelkHost) mounter() *schelkMounter {
+	return &schelkMounter{
+		bin:       "schelk",
+		statePath: "/var/lib/schelk/state.json",
+		readState: func() (*SchelkState, error) {
+			v := f.view()
+
+			return v.state, v.stateErr
+		},
+		readMounts: func() ([]mountInfoEntry, error) {
+			v := f.view()
+			if v.mountsErr != nil {
+				return nil, v.mountsErr
+			}
+
+			return parseMountInfo(v.mounts), nil
+		},
+		mount: func(context.Context) error {
+			f.mountCalls++
+
+			return f.mountErr
+		},
+	}
+}
+
+func TestEnsureSchelkMounted(t *testing.T) {
+	unmounted := &SchelkState{MountPoint: "/schelk"}
+	mounted := &SchelkState{MountPoint: "/schelk", IsMounted: true}
+
+	tests := []struct {
+		name           string
+		before, after  schelkView
+		mountErr       error
+		wantMountCalls int
+		wantErr        string
+	}{
+		{
+			name:           "unmounted with a container base bind mounts over it",
+			before:         schelkView{state: unmounted, mounts: mountTable(rootMount, baseBindMount)},
+			after:          schelkView{state: mounted, mounts: mountTable(rootMount, baseBindMount, propagatedVolumeMount)},
+			wantMountCalls: 1,
+		},
+		{
+			name:           "unmounted with nothing at the mount point mounts",
+			before:         schelkView{state: unmounted, mounts: mountTable(rootMount)},
+			after:          schelkView{state: mounted, mounts: mountTable(rootMount, hostVolumeMount)},
+			wantMountCalls: 1,
+		},
+		{
+			name:   "mounted on the host does not mount",
+			before: schelkView{state: mounted, mounts: mountTable(rootMount, hostVolumeMount)},
+		},
+		{
+			name:   "mounted and propagated over the base bind does not mount",
+			before: schelkView{state: mounted, mounts: mountTable(rootMount, baseBindMount, propagatedVolumeMount)},
+		},
+		{
+			name:    "mounted but only the base bind is visible is inconsistent",
+			before:  schelkView{state: mounted, mounts: mountTable(rootMount, baseBindMount)},
+			wantErr: "full-recover",
+		},
+		{
+			name:    "mounted but nothing at the mount point is inconsistent",
+			before:  schelkView{state: mounted, mounts: mountTable(rootMount)},
+			wantErr: "full-recover",
+		},
+		{
+			name:           "mount succeeds but only the base bind is visible after it",
+			before:         schelkView{state: unmounted, mounts: mountTable(rootMount, baseBindMount)},
+			after:          schelkView{state: mounted, mounts: mountTable(rootMount, baseBindMount)},
+			wantMountCalls: 1,
+			wantErr:        "reported success",
+		},
+		{
+			name:           "mount succeeds but state still says unmounted",
+			before:         schelkView{state: unmounted, mounts: mountTable(rootMount)},
+			after:          schelkView{state: unmounted, mounts: mountTable(rootMount, hostVolumeMount)},
+			wantMountCalls: 1,
+			wantErr:        "reported success",
+		},
+		{
+			name:           "mount failure fails closed",
+			before:         schelkView{state: unmounted, mounts: mountTable(rootMount, baseBindMount)},
+			mountErr:       errors.New("`schelk mount` failed: exit status 1 (output: boom)"),
+			wantMountCalls: 1,
+			wantErr:        "boom",
+		},
+		{
+			name:    "unreadable state fails without mounting",
+			before:  schelkView{stateErr: errors.New("parsing state.json: unexpected end of JSON input")},
+			wantErr: "unexpected end of JSON input",
+		},
+		{
+			name:           "unreadable state after mount fails",
+			before:         schelkView{state: unmounted, mounts: mountTable(rootMount)},
+			after:          schelkView{stateErr: errors.New("state.json vanished")},
+			wantMountCalls: 1,
+			wantErr:        "state.json vanished",
+		},
+		{
+			name:    "unreadable mount table fails",
+			before:  schelkView{state: mounted, mountsErr: errors.New("no procfs")},
+			wantErr: "no procfs",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			host := &fakeSchelkHost{before: tt.before, after: tt.after, mountErr: tt.mountErr}
+
+			err := host.mounter().ensureMounted(context.Background())
+
+			assert.Equal(t, tt.wantMountCalls, host.mountCalls, "schelk mount calls")
+
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+
+				return
+			}
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
+}
+
+func TestIsSchelkVolume(t *testing.T) {
+	defaultName := &SchelkState{MountPoint: "/schelk"}
+	customName := &SchelkState{MountPoint: "/schelk", DMEraName: "my_era"}
+
+	tests := []struct {
+		name  string
+		state *SchelkState
+		mount *mountInfoEntry
+		want  bool
+	}{
+		{
+			name:  "dm-era filesystem of the default device",
+			state: defaultName,
+			mount: &mountInfoEntry{Root: "/", MountPoint: "/schelk", Source: "/dev/mapper/bench_era"},
+			want:  true,
+		},
+		{
+			name:  "dm-era filesystem of a named device",
+			state: customName,
+			mount: &mountInfoEntry{Root: "/", MountPoint: "/schelk", Source: "/dev/mapper/my_era"},
+			want:  true,
+		},
+		{
+			name:  "bind of the bare mount-point directory",
+			state: defaultName,
+			mount: &mountInfoEntry{Root: "/schelk", MountPoint: "/schelk", Source: "/dev/sda1"},
+		},
+		{
+			name:  "bind of a directory inside the volume",
+			state: defaultName,
+			mount: &mountInfoEntry{Root: "/tier", MountPoint: "/schelk", Source: "/dev/mapper/bench_era"},
+		},
+		{
+			name:  "another dm-era device",
+			state: customName,
+			mount: &mountInfoEntry{Root: "/", MountPoint: "/schelk", Source: "/dev/mapper/bench_era"},
+		},
+		{
+			name:  "nothing mounted",
+			state: defaultName,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, isSchelkVolume(tt.state, tt.mount))
+		})
+	}
+}
+
+func TestReadSchelkState_DMEraName(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	data := `{"mount_point":"/schelk","is_mounted":true,"dm_era_name":"my_era","fstype":"ext4"}`
+	require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+
+	state, err := ReadSchelkState(path)
+	require.NoError(t, err)
+	assert.Equal(t, "/dev/mapper/my_era", state.devicePath())
+
+	// State files that predate dm_era_name use schelk's default device name.
+	writeSchelkState(t, "/schelk")
+
+	state, err = ReadSchelkState(SchelkStatePath())
+	require.NoError(t, err)
+	assert.Equal(t, "/dev/mapper/bench_era", state.devicePath())
 }
 
 func TestRestoreSchelk_NoMountPoint(t *testing.T) {

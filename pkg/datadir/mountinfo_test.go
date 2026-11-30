@@ -64,3 +64,30 @@ func TestParseMountInfo(t *testing.T) {
 		})
 	}
 }
+
+func TestTopMountAt(t *testing.T) {
+	root := mountInfoEntry{ID: "1", ParentID: "0", Root: "/", MountPoint: "/"}
+	base := mountInfoEntry{ID: "100", ParentID: "1", Root: "/schelk", MountPoint: "/schelk"}
+	volume := mountInfoEntry{ID: "201", ParentID: "100", Root: "/", MountPoint: "/schelk"}
+	over := mountInfoEntry{ID: "300", ParentID: "201", Root: "/other", MountPoint: "/schelk"}
+	child := mountInfoEntry{ID: "400", ParentID: "201", Root: "/", MountPoint: "/schelk/sub"}
+
+	tests := []struct {
+		name    string
+		entries []mountInfoEntry
+		want    *mountInfoEntry
+	}{
+		{name: "nothing mounted there", entries: []mountInfoEntry{root}, want: nil},
+		{name: "single mount", entries: []mountInfoEntry{root, base}, want: &base},
+		{name: "stacked mount hides the one below", entries: []mountInfoEntry{root, base, volume}, want: &volume},
+		{name: "stacking follows parents, not line order", entries: []mountInfoEntry{root, volume, base}, want: &volume},
+		{name: "mount over the volume hides it", entries: []mountInfoEntry{root, base, volume, over}, want: &over},
+		{name: "mount below the mount point does not count", entries: []mountInfoEntry{root, base, volume, child}, want: &volume},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, topMountAt(tt.entries, "/schelk"))
+		})
+	}
+}
