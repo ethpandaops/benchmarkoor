@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -89,6 +90,8 @@ const (
 	baseBindMount         = "100 1 8:1 /schelk /schelk rw,relatime master:1 - ext4 /dev/sda1 rw"
 	hostVolumeMount       = "200 1 253:0 / /schelk rw,noatime shared:2 - ext4 /dev/mapper/bench_era rw"
 	propagatedVolumeMount = "201 100 253:0 / /schelk rw,noatime master:2 - ext4 /dev/mapper/bench_era rw"
+	// overVolumeMount is a bind of a host directory stacked on the volume.
+	overVolumeMount = "300 201 8:1 /other /schelk rw,relatime - ext4 /dev/sda1 rw"
 )
 
 func mountTable(lines ...string) string {
@@ -104,15 +107,18 @@ type schelkView struct {
 }
 
 // fakeSchelkHost stands in for schelk and the kernel: it serves the before
-// view until `schelk mount` runs, and the after view from then on.
+// view until `schelk mount` or `schelk restore` runs, and the after view from
+// then on.
 type fakeSchelkHost struct {
 	before, after schelkView
 	mountErr      error
 	mountCalls    int
+	restoreErr    error
+	restoreCalls  int
 }
 
 func (f *fakeSchelkHost) view() schelkView {
-	if f.mountCalls > 0 {
+	if f.mountCalls > 0 || f.restoreCalls > 0 {
 		return f.after
 	}
 
@@ -140,6 +146,11 @@ func (f *fakeSchelkHost) mounter() *schelkMounter {
 			f.mountCalls++
 
 			return f.mountErr
+		},
+		restore: func(context.Context) error {
+			f.restoreCalls++
+
+			return f.restoreErr
 		},
 	}
 }
@@ -242,6 +253,180 @@ func TestEnsureSchelkMounted(t *testing.T) {
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.wantErr)
 		})
+	}
+}
+
+// TestSchelkRestoreVerification covers the check after `schelk restore` that
+// both RestoreSchelk and the provider's Prepare run: the state must say mounted
+// and the mount point must show the volume, not whatever else is mounted there.
+func TestSchelkRestoreVerification(t *testing.T) {
+	unmounted := &SchelkState{MountPoint: "/schelk"}
+	mounted := &SchelkState{MountPoint: "/schelk", IsMounted: true}
+
+	tests := []struct {
+		name             string
+		before, after    schelkView
+		restoreErr       error
+		wantRestoreCalls int
+		wantErr          string
+	}{
+		{
+			name:             "restored volume visible on the host",
+			before:           schelkView{state: unmounted, mounts: mountTable(rootMount)},
+			after:            schelkView{state: mounted, mounts: mountTable(rootMount, hostVolumeMount)},
+			wantRestoreCalls: 1,
+		},
+		{
+			name:             "restored volume propagated over the base bind",
+			before:           schelkView{state: unmounted, mounts: mountTable(rootMount, baseBindMount)},
+			after:            schelkView{state: mounted, mounts: mountTable(rootMount, baseBindMount, propagatedVolumeMount)},
+			wantRestoreCalls: 1,
+		},
+		{
+			name:             "dirty mounted volume restored in place",
+			before:           schelkView{state: mounted, mounts: mountTable(rootMount, hostVolumeMount)},
+			after:            schelkView{state: mounted, mounts: mountTable(rootMount, hostVolumeMount)},
+			wantRestoreCalls: 1,
+		},
+		{
+			name:             "only the base bind is visible after restore",
+			before:           schelkView{state: unmounted, mounts: mountTable(rootMount, baseBindMount)},
+			after:            schelkView{state: mounted, mounts: mountTable(rootMount, baseBindMount)},
+			wantRestoreCalls: 1,
+			wantErr:          "reported success",
+		},
+		{
+			name:             "nothing at the mount point after restore",
+			before:           schelkView{state: unmounted, mounts: mountTable(rootMount)},
+			after:            schelkView{state: mounted, mounts: mountTable(rootMount)},
+			wantRestoreCalls: 1,
+			wantErr:          "reported success",
+		},
+		{
+			name:   "volume hidden by a mount over it after restore",
+			before: schelkView{state: unmounted, mounts: mountTable(rootMount, baseBindMount)},
+			after: schelkView{state: mounted, mounts: mountTable(
+				rootMount, baseBindMount, propagatedVolumeMount, overVolumeMount)},
+			wantRestoreCalls: 1,
+			wantErr:          "reported success",
+		},
+		{
+			name:             "state still says unmounted after restore",
+			before:           schelkView{state: unmounted, mounts: mountTable(rootMount)},
+			after:            schelkView{state: unmounted, mounts: mountTable(rootMount, hostVolumeMount)},
+			wantRestoreCalls: 1,
+			wantErr:          "reported success",
+		},
+		{
+			name:             "restore failure fails closed",
+			before:           schelkView{state: unmounted, mounts: mountTable(rootMount, baseBindMount)},
+			restoreErr:       errors.New("`schelk restore` failed: exit status 1 (output: boom)"),
+			wantRestoreCalls: 1,
+			wantErr:          "boom",
+		},
+		{
+			name:    "unreadable state fails without restoring",
+			before:  schelkView{stateErr: errors.New("parsing state.json: unexpected end of JSON input")},
+			wantErr: "unexpected end of JSON input",
+		},
+		{
+			name:    "no mount point fails without restoring",
+			before:  schelkView{state: &SchelkState{}},
+			wantErr: "no mount_point",
+		},
+		{
+			name:             "unreadable state after restore fails",
+			before:           schelkView{state: unmounted, mounts: mountTable(rootMount)},
+			after:            schelkView{stateErr: errors.New("state.json vanished")},
+			wantRestoreCalls: 1,
+			wantErr:          "state.json vanished",
+		},
+		{
+			name:             "unreadable mount table after restore fails",
+			before:           schelkView{state: unmounted, mounts: mountTable(rootMount)},
+			after:            schelkView{state: mounted, mountsErr: errors.New("no procfs")},
+			wantRestoreCalls: 1,
+			wantErr:          "no procfs",
+		},
+	}
+
+	// Both callers run `schelk restore` and then the same verification.
+	callers := []struct {
+		name string
+		run  func(t *testing.T, m *schelkMounter) error
+	}{
+		{
+			name: "RestoreSchelk",
+			run: func(_ *testing.T, m *schelkMounter) error {
+				return m.restoreBaseline(context.Background())
+			},
+		},
+		{
+			name: "Prepare",
+			run: func(t *testing.T, m *schelkMounter) error {
+				t.Helper()
+
+				p := testSchelkProvider(m)
+
+				prepared, err := p.Prepare(context.Background(), &ProviderConfig{
+					InstanceID: "test",
+					SourceDir:  "/schelk/data",
+				})
+				if err == nil {
+					assert.Equal(t, "/schelk/data", prepared.MountPath)
+				}
+
+				return err
+			},
+		},
+	}
+
+	for _, caller := range callers {
+		for _, tt := range tests {
+			t.Run(caller.name+"/"+tt.name, func(t *testing.T) {
+				host := &fakeSchelkHost{before: tt.before, after: tt.after, restoreErr: tt.restoreErr}
+
+				err := caller.run(t, host.mounter())
+
+				assert.Equal(t, tt.wantRestoreCalls, host.restoreCalls, "schelk restore calls")
+				assert.Zero(t, host.mountCalls, "schelk mount calls")
+
+				if tt.wantErr == "" {
+					require.NoError(t, err)
+
+					return
+				}
+
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+			})
+		}
+	}
+}
+
+func TestSchelkProviderPrepare_SourceOutsideMountPoint(t *testing.T) {
+	host := &fakeSchelkHost{
+		before: schelkView{state: &SchelkState{MountPoint: "/schelk"}, mounts: mountTable(rootMount)},
+	}
+
+	_, err := testSchelkProvider(host.mounter()).Prepare(context.Background(), &ProviderConfig{
+		InstanceID: "test",
+		SourceDir:  "/elsewhere/data",
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "is not under schelk mount point")
+	assert.Zero(t, host.restoreCalls, "schelk restore calls")
+}
+
+// testSchelkProvider returns a schelk provider that uses m instead of the real
+// schelk, state file and mount table, and discards its logs.
+func testSchelkProvider(m *schelkMounter) *schelkProvider {
+	log := logrus.New()
+	log.SetOutput(io.Discard)
+
+	return &schelkProvider{
+		log:        log,
+		newMounter: func(logrus.FieldLogger) *schelkMounter { return m },
 	}
 }
 
