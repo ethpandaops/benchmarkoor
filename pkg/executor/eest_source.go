@@ -1290,7 +1290,7 @@ func (s *EESTSource) GetGenesisPathForGroup(genesisHash, clientType string) stri
 // fall back to the old one so both work.
 func (s *EESTSource) resolveClientGenesis(clientType string) ([]string, string) {
 	switch clientType {
-	case "geth", "erigon", "reth", "nimbus", "ethrex":
+	case "geth", "erigon", "reth", "nimbus", "ethrex", "xone":
 		return []string{"go-ethereum_default", "go-ethereum"}, "genesis.json"
 	case "nethermind":
 		return []string{"nethermind_default", "nethermind"}, "chainspec.json"
