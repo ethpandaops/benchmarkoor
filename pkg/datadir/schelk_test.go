@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethpandaops/benchmarkoor/pkg/blockdev"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -100,7 +101,7 @@ const (
 )
 
 // fakeDMDevices are the device-mapper devices that sysfs lists by dm name.
-var fakeDMDevices = map[string]dmDevice{
+var fakeDMDevices = map[string]blockdev.DMDevice{
 	"bench_era": {Kernel: "dm-0", MajMin: "253:0"},
 	"my_era":    {Kernel: "dm-1", MajMin: "253:1"},
 	"other_era": {Kernel: "dm-2", MajMin: "253:2"},
@@ -148,17 +149,17 @@ func (f *fakeSchelkHost) mounter() *schelkMounter {
 
 			return v.state, v.stateErr
 		},
-		readMounts: func() ([]mountInfoEntry, error) {
+		readMounts: func() ([]blockdev.MountEntry, error) {
 			v := f.view()
 			if v.mountsErr != nil {
 				return nil, v.mountsErr
 			}
 
-			return parseMountInfo(v.mounts), nil
+			return blockdev.ParseMountInfo(v.mounts), nil
 		},
-		findDM: func(name string) (dmDevice, bool, error) {
+		findDM: func(name string) (blockdev.DMDevice, bool, error) {
 			if f.view().dmGone {
-				return dmDevice{}, false, nil
+				return blockdev.DMDevice{}, false, nil
 			}
 
 			dev, ok := fakeDMDevices[name]
@@ -462,55 +463,55 @@ func TestShowsVolume(t *testing.T) {
 	tests := []struct {
 		name  string
 		dmEra string
-		mount *mountInfoEntry
+		mount *blockdev.MountEntry
 		want  bool
 	}{
 		{
 			name:  "whole filesystem of the dm-era device",
-			mount: &mountInfoEntry{MajMin: "253:0", Root: "/", Source: "/dev/mapper/bench_era"},
+			mount: &blockdev.MountEntry{MajMin: "253:0", Root: "/", Source: "/dev/mapper/bench_era"},
 			want:  true,
 		},
 		{
 			name:  "dm node spelling of the source",
-			mount: &mountInfoEntry{MajMin: "253:0", Root: "/", Source: "/dev/dm-0"},
+			mount: &blockdev.MountEntry{MajMin: "253:0", Root: "/", Source: "/dev/dm-0"},
 			want:  true,
 		},
 		{
 			name:  "source text of the volume on a non-dm device",
-			mount: &mountInfoEntry{MajMin: "8:2", Root: "/", Source: "/dev/mapper/bench_era"},
+			mount: &blockdev.MountEntry{MajMin: "8:2", Root: "/", Source: "/dev/mapper/bench_era"},
 		},
 		{
 			name:  "another dm device",
-			mount: &mountInfoEntry{MajMin: "253:2", Root: "/", Source: "/dev/mapper/other_era"},
+			mount: &blockdev.MountEntry{MajMin: "253:2", Root: "/", Source: "/dev/mapper/other_era"},
 		},
 		{
 			name:  "bind of the bare mount-point directory",
-			mount: &mountInfoEntry{MajMin: "8:1", Root: "/schelk", Source: "/dev/sda1"},
+			mount: &blockdev.MountEntry{MajMin: "8:1", Root: "/schelk", Source: "/dev/sda1"},
 		},
 		{
 			name:  "bind of a directory inside the volume",
-			mount: &mountInfoEntry{MajMin: "253:0", Root: "/tier", Source: "/dev/mapper/bench_era"},
+			mount: &blockdev.MountEntry{MajMin: "253:0", Root: "/tier", Source: "/dev/mapper/bench_era"},
 		},
 		{
 			name: "nothing mounted",
 		},
 		{
 			name:  "btrfs reports an anonymous device and names the volume as its source",
-			mount: &mountInfoEntry{MajMin: "0:45", Root: "/", Source: "/dev/mapper/bench_era"},
+			mount: &blockdev.MountEntry{MajMin: "0:45", Root: "/", Source: "/dev/mapper/bench_era"},
 			want:  true,
 		},
 		{
 			name:  "btrfs names the volume by its dm node",
-			mount: &mountInfoEntry{MajMin: "0:45", Root: "/", Source: "/dev/dm-0"},
+			mount: &blockdev.MountEntry{MajMin: "0:45", Root: "/", Source: "/dev/dm-0"},
 			want:  true,
 		},
 		{
 			name:  "anonymous device naming another source",
-			mount: &mountInfoEntry{MajMin: "0:45", Root: "/", Source: "/dev/mapper/other_era"},
+			mount: &blockdev.MountEntry{MajMin: "0:45", Root: "/", Source: "/dev/mapper/other_era"},
 		},
 		{
 			name:  "anonymous device of a non-block filesystem",
-			mount: &mountInfoEntry{MajMin: "0:31", Root: "/", Source: "tmpfs"},
+			mount: &blockdev.MountEntry{MajMin: "0:31", Root: "/", Source: "tmpfs"},
 		},
 	}
 
@@ -522,7 +523,7 @@ func TestShowsVolume(t *testing.T) {
 	}
 
 	t.Run("no live dm-era device", func(t *testing.T) {
-		v := mountPointView{visible: &mountInfoEntry{MajMin: "253:0", Root: "/", Source: "/dev/mapper/bench_era"}}
+		v := mountPointView{visible: &blockdev.MountEntry{MajMin: "253:0", Root: "/", Source: "/dev/mapper/bench_era"}}
 		assert.False(t, v.showsVolume("bench_era"))
 	})
 }
@@ -533,39 +534,14 @@ func TestEnsureSchelkMounted_UnreadableSysfsFailsClosed(t *testing.T) {
 		mounts: mountTable(rootMount, hostVolumeMount),
 	}}
 	m := host.mounter()
-	m.findDM = func(string) (dmDevice, bool, error) { return dmDevice{}, false, errors.New("sysfs not mounted") }
+	m.findDM = func(string) (blockdev.DMDevice, bool, error) {
+		return blockdev.DMDevice{}, false, errors.New("sysfs not mounted")
+	}
 
 	err := m.ensureMounted(context.Background())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "sysfs not mounted")
 	assert.NotContains(t, err.Error(), "full-recover", "an unreadable sysfs is not a crash")
-}
-
-func TestFindDMDevice(t *testing.T) {
-	sysfs := t.TempDir()
-
-	addDM := func(kernel, name, dev string) {
-		dir := filepath.Join(sysfs, "block", kernel)
-		require.NoError(t, os.MkdirAll(filepath.Join(dir, "dm"), 0o755))
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "dm", "name"), []byte(name+"\n"), 0o600))
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "dev"), []byte(dev+"\n"), 0o600))
-	}
-
-	addDM("dm-0", "other_era", "253:0")
-	addDM("dm-3", "bench_era", "253:3")
-	require.NoError(t, os.MkdirAll(filepath.Join(sysfs, "block", "sda"), 0o755))
-
-	dev, ok, err := findDMDevice(sysfs, "bench_era")
-	require.NoError(t, err)
-	assert.True(t, ok)
-	assert.Equal(t, dmDevice{Kernel: "dm-3", MajMin: "253:3"}, dev)
-
-	_, ok, err = findDMDevice(sysfs, "my_era")
-	require.NoError(t, err)
-	assert.False(t, ok, "no dm device has that name")
-
-	_, _, err = findDMDevice(filepath.Join(sysfs, "missing"), "bench_era")
-	require.Error(t, err, "an unreadable sysfs is an error, not a missing device")
 }
 
 func TestReadSchelkState_DMEraName(t *testing.T) {

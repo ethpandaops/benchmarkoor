@@ -269,7 +269,7 @@ func TestResolve(t *testing.T) {
 }
 
 func TestParseMountInfo(t *testing.T) {
-	entries := parseMountInfo(testMountInfo + "garbage line\n")
+	entries := ParseMountInfo(testMountInfo + "garbage line\n")
 	require.Len(t, entries, 8)
 
 	overlay := findMount(entries, "0:45")

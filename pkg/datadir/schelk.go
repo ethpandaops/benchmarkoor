@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ethpandaops/benchmarkoor/pkg/blockdev"
 	"github.com/sirupsen/logrus"
 )
 
@@ -47,10 +48,11 @@ var SchelkGracePeriod = 60 * time.Second
 var SchelkMountInfoPath = "/proc/self/mountinfo"
 
 // SchelkSysfsPath is the sysfs mount that the schelk mount and restore checks
-// read to find the device-mapper name of the device that a mount is on.
+// read to find schelk's dm-era device, and with it the device number that the
+// mount point must show.
 //
 // var (not const) so tests in other packages can point it at a fixture.
-var SchelkSysfsPath = "/sys"
+var SchelkSysfsPath = blockdev.DefaultSysfsPath
 
 // SchelkBinary returns the schelk executable path: SchelkBinaryEnv if
 // set, otherwise the unqualified binary name (resolved via PATH).
@@ -182,50 +184,6 @@ func (s *SchelkState) dmEraName() string {
 	}
 
 	return s.DMEraName
-}
-
-// dmDevice is a device-mapper device as sysfs lists it.
-type dmDevice struct {
-	Kernel string // kernel name, such as "dm-0"
-	MajMin string // device number, "major:minor"
-}
-
-// findDMDevice returns the device-mapper device that sysfs lists under the dm
-// name, and whether one exists. It fails when sysfs cannot be read, so that a
-// namespace without sysfs is not mistaken for a host without the device.
-func findDMDevice(sysfs, name string) (dmDevice, bool, error) {
-	blockDir := filepath.Join(sysfs, "block")
-
-	entries, err := os.ReadDir(blockDir)
-	if err != nil {
-		return dmDevice{}, false, fmt.Errorf("listing block devices: %w", err)
-	}
-
-	for _, e := range entries {
-		if !strings.HasPrefix(e.Name(), "dm-") {
-			continue
-		}
-
-		dir := filepath.Join(blockDir, e.Name())
-
-		data, err := os.ReadFile(filepath.Join(dir, "dm", "name"))
-		if err != nil {
-			return dmDevice{}, false, fmt.Errorf("reading dm name of %s: %w", e.Name(), err)
-		}
-
-		if strings.TrimSpace(string(data)) != name {
-			continue
-		}
-
-		dev, err := os.ReadFile(filepath.Join(dir, "dev"))
-		if err != nil {
-			return dmDevice{}, false, fmt.Errorf("reading device number of %s: %w", e.Name(), err)
-		}
-
-		return dmDevice{Kernel: e.Name(), MajMin: strings.TrimSpace(string(dev))}, true, nil
-	}
-
-	return dmDevice{}, false, nil
 }
 
 type schelkProvider struct {
@@ -408,10 +366,10 @@ type schelkMounter struct {
 	bin        string
 	statePath  string
 	readState  func() (*SchelkState, error)
-	readMounts func() ([]mountInfoEntry, error)
+	readMounts func() ([]blockdev.MountEntry, error)
 	// findDM returns the device-mapper device with a dm name, and whether
 	// one exists.
-	findDM  func(name string) (dmDevice, bool, error)
+	findDM  func(name string) (blockdev.DMDevice, bool, error)
 	mount   func(ctx context.Context) error
 	restore func(ctx context.Context) error
 }
@@ -428,8 +386,8 @@ func newSchelkMounter(log logrus.FieldLogger) *schelkMounter {
 		bin:        bin,
 		statePath:  statePath,
 		readState:  func() (*SchelkState, error) { return ReadSchelkState(statePath) },
-		readMounts: func() ([]mountInfoEntry, error) { return readMountInfo(mountInfoPath) },
-		findDM:     func(name string) (dmDevice, bool, error) { return findDMDevice(sysfsPath, name) },
+		readMounts: func() ([]blockdev.MountEntry, error) { return blockdev.ReadMountInfo(mountInfoPath) },
+		findDM:     func(name string) (blockdev.DMDevice, bool, error) { return blockdev.FindDMDevice(sysfsPath, name) },
 		mount: func(ctx context.Context) error {
 			return mountWaitingForLock(ctx, log, bin, schelkLockPollWait)
 		},
@@ -533,9 +491,9 @@ func (m *schelkMounter) verifyVisible(verb string) error {
 // mounts there.
 type mountPointView struct {
 	// visible is the mount visible at the mount point, nil when none is.
-	visible *mountInfoEntry
+	visible *blockdev.MountEntry
 	// dmEra is the state's dm-era device, valid when dmEraLive is set.
-	dmEra     dmDevice
+	dmEra     blockdev.DMDevice
 	dmEraLive bool
 }
 
@@ -556,7 +514,7 @@ func (m *schelkMounter) viewMountPoint(state *SchelkState) (mountPointView, erro
 	}
 
 	return mountPointView{
-		visible:   topMountAt(mounts, filepath.Clean(state.MountPoint)),
+		visible:   blockdev.VisibleMountAt(mounts, filepath.Clean(state.MountPoint)),
 		dmEra:     dev,
 		dmEraLive: live,
 	}, nil
@@ -580,6 +538,9 @@ func (v mountPointView) showsVolume(dmEraName string) bool {
 
 	// Filesystems such as btrfs report an anonymous device number (major 0)
 	// rather than the block device they are on, so only the source names it.
+	// This trusts the source text: a virtual filesystem mounted with the
+	// volume's device path as its source would pass. Only a deliberate mount
+	// does that, and a mount point that the volume shows is not one.
 	return strings.HasPrefix(v.visible.MajMin, "0:") &&
 		(v.visible.Source == "/dev/mapper/"+dmEraName || v.visible.Source == "/dev/"+v.dmEra.Kernel)
 }
@@ -595,7 +556,7 @@ func (v mountPointView) describeDMEra(dmEraName string) string {
 
 // describeMount names the filesystem that mount v shows and the device it is
 // on, for error messages.
-func describeMount(v *mountInfoEntry) string {
+func describeMount(v *blockdev.MountEntry) string {
 	if v == nil {
 		return "no mount"
 	}
