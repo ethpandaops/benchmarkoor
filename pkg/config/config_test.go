@@ -2891,9 +2891,10 @@ func TestValidateDataDirMethods_SchelkBinary(t *testing.T) {
 		require.NoError(t, os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600))
 
 		sysfs := t.TempDir()
-		dmDir := filepath.Join(sysfs, "dev", "block", "253:0", "dm")
-		require.NoError(t, os.MkdirAll(dmDir, 0o755))
-		require.NoError(t, os.WriteFile(filepath.Join(dmDir, "name"), []byte("bench_era\n"), 0o600))
+		dmDir := filepath.Join(sysfs, "block", "dm-0")
+		require.NoError(t, os.MkdirAll(filepath.Join(dmDir, "dm"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dmDir, "dm", "name"), []byte("bench_era\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dmDir, "dev"), []byte("253:0\n"), 0o600))
 
 		prevMountInfo, prevSysfs := datadir.SchelkMountInfoPath, datadir.SchelkSysfsPath
 		datadir.SchelkMountInfoPath, datadir.SchelkSysfsPath = path, sysfs
@@ -3070,8 +3071,15 @@ exit 0
 
 	t.Run("state inconsistency points user at full-recover", func(t *testing.T) {
 		stageSchelkBin(t, "schelk")
-		// State says mounted at a path that isn't in /proc/mounts.
-		stageSchelkState(t, filepath.Join(t.TempDir(), "fake-mount-point"), true)
+		// State says mounted, but nothing is mounted there and the dm-era
+		// device is gone, as after a reboot.
+		stageSchelkState(t, "/schelk", true)
+		stageMountTable(t, rootMount)
+
+		noDM := t.TempDir()
+		require.NoError(t, os.Mkdir(filepath.Join(noDM, "block"), 0o755))
+
+		datadir.SchelkSysfsPath = noDM
 
 		cfg := mkCfg("schelk", validDir)
 		err := cfg.validateDataDirMethods(ValidateOpts{})

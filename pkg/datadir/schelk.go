@@ -184,21 +184,48 @@ func (s *SchelkState) dmEraName() string {
 	return s.DMEraName
 }
 
-// readDMName returns the device-mapper name that sysfs reports for the block
-// device majMin ("major:minor"). It fails for a device that is not a dm device.
-func readDMName(sysfs, majMin string) (string, error) {
-	var major, minor uint32
-	if _, err := fmt.Sscanf(majMin, "%d:%d", &major, &minor); err != nil ||
-		fmt.Sprintf("%d:%d", major, minor) != majMin {
-		return "", fmt.Errorf("invalid device number %q", majMin)
-	}
+// dmDevice is a device-mapper device as sysfs lists it.
+type dmDevice struct {
+	Kernel string // kernel name, such as "dm-0"
+	MajMin string // device number, "major:minor"
+}
 
-	data, err := os.ReadFile(filepath.Join(sysfs, "dev", "block", majMin, "dm", "name"))
+// findDMDevice returns the device-mapper device that sysfs lists under the dm
+// name, and whether one exists. It fails when sysfs cannot be read, so that a
+// namespace without sysfs is not mistaken for a host without the device.
+func findDMDevice(sysfs, name string) (dmDevice, bool, error) {
+	blockDir := filepath.Join(sysfs, "block")
+
+	entries, err := os.ReadDir(blockDir)
 	if err != nil {
-		return "", fmt.Errorf("reading dm name of device %s: %w", majMin, err)
+		return dmDevice{}, false, fmt.Errorf("listing block devices: %w", err)
 	}
 
-	return strings.TrimSpace(string(data)), nil
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), "dm-") {
+			continue
+		}
+
+		dir := filepath.Join(blockDir, e.Name())
+
+		data, err := os.ReadFile(filepath.Join(dir, "dm", "name"))
+		if err != nil {
+			return dmDevice{}, false, fmt.Errorf("reading dm name of %s: %w", e.Name(), err)
+		}
+
+		if strings.TrimSpace(string(data)) != name {
+			continue
+		}
+
+		dev, err := os.ReadFile(filepath.Join(dir, "dev"))
+		if err != nil {
+			return dmDevice{}, false, fmt.Errorf("reading device number of %s: %w", e.Name(), err)
+		}
+
+		return dmDevice{Kernel: e.Name(), MajMin: strings.TrimSpace(string(dev))}, true, nil
+	}
+
+	return dmDevice{}, false, nil
 }
 
 type schelkProvider struct {
@@ -250,7 +277,7 @@ func (p *schelkProvider) Prepare(ctx context.Context, cfg *ProviderConfig) (*Pre
 	// inconsistent (e.g. post-crash), schelk will surface the error and
 	// the user must run `schelk full-recover` once before retrying.
 	if err := m.restore(ctx); err != nil {
-		return nil, fmt.Errorf("schelk restore: %w", err)
+		return nil, err
 	}
 
 	// Check that the restored volume is what the mount point shows. A mount
@@ -382,8 +409,9 @@ type schelkMounter struct {
 	statePath  string
 	readState  func() (*SchelkState, error)
 	readMounts func() ([]mountInfoEntry, error)
-	// dmName returns the device-mapper name of a "major:minor" device.
-	dmName  func(majMin string) (string, error)
+	// findDM returns the device-mapper device with a dm name, and whether
+	// one exists.
+	findDM  func(name string) (dmDevice, bool, error)
 	mount   func(ctx context.Context) error
 	restore func(ctx context.Context) error
 }
@@ -401,7 +429,7 @@ func newSchelkMounter(log logrus.FieldLogger) *schelkMounter {
 		statePath:  statePath,
 		readState:  func() (*SchelkState, error) { return ReadSchelkState(statePath) },
 		readMounts: func() ([]mountInfoEntry, error) { return readMountInfo(mountInfoPath) },
-		dmName:     func(majMin string) (string, error) { return readDMName(sysfsPath, majMin) },
+		findDM:     func(name string) (dmDevice, bool, error) { return findDMDevice(sysfsPath, name) },
 		mount: func(ctx context.Context) error {
 			return mountWaitingForLock(ctx, log, bin, schelkLockPollWait)
 		},
@@ -432,24 +460,36 @@ func (m *schelkMounter) ensureMounted(ctx context.Context) error {
 	}
 
 	if state.IsMounted {
-		visible, err := m.visibleMount(state.MountPoint)
+		view, err := m.viewMountPoint(state)
 		if err != nil {
 			return err
 		}
 
-		if !m.isSchelkVolume(state, visible) {
-			// schelk state says mounted but the kernel disagrees — typically a
-			// crash or interrupted recover left dm-era and state out of sync.
+		switch {
+		case view.showsVolume(state.dmEraName()):
+			return nil
+		case view.dmEraLive:
+			// The device schelk mounts exists, so this is not the crash state
+			// that full-recover resolves (full-recover refuses a live device).
+			return fmt.Errorf(
+				"schelk state at %q says is_mounted=true and %s exists, but %q shows %s: either "+
+					"schelk's mount does not reach this mount namespace (%s) or the volume was "+
+					"unmounted outside schelk",
+				m.statePath, view.describeDMEra(state.dmEraName()), state.MountPoint,
+				describeMount(view.visible), propagationHint(state.MountPoint),
+			)
+		default:
+			// schelk state says mounted but its dm-era device is gone —
+			// typically a crash or reboot left dm-era and state out of sync.
 			// `schelk mount` will refuse ("Volume is already mounted"); only
 			// `schelk full-recover` can re-establish a consistent baseline.
 			return fmt.Errorf(
-				"schelk state at %q says is_mounted=true but %q shows %s, not dm-era device %q "+
+				"schelk state at %q says is_mounted=true but %s does not exist and %q shows %s "+
 					"(inconsistent, likely from a prior crash) — run `%s full-recover` to reset, then retry",
-				m.statePath, state.MountPoint, m.describeMount(visible), state.dmEraName(), m.bin,
+				m.statePath, view.describeDMEra(state.dmEraName()), state.MountPoint,
+				describeMount(view.visible), m.bin,
 			)
 		}
-
-		return nil
 	}
 
 	// The state says unmounted, so mount even when the mount point already
@@ -472,67 +512,102 @@ func (m *schelkMounter) verifyVisible(verb string) error {
 		return fmt.Errorf("re-reading schelk state after `%s %s`: %w", m.bin, verb, err)
 	}
 
-	visible, err := m.visibleMount(state.MountPoint)
+	view, err := m.viewMountPoint(state)
 	if err != nil {
 		return err
 	}
 
-	if !state.IsMounted || !m.isSchelkVolume(state, visible) {
+	if !state.IsMounted || !view.showsVolume(state.dmEraName()) {
 		return fmt.Errorf(
 			"`%s %s` reported success but the schelk volume is not visible: state is_mounted=%t, "+
-				"%q shows %s, want dm-era device %q (when benchmarkoor runs in a container, schelk's "+
-				"mount must propagate into it, e.g. through an rslave bind of %q)",
-			m.bin, verb, state.IsMounted, state.MountPoint, m.describeMount(visible), state.dmEraName(),
-			state.MountPoint,
+				"%q shows %s, want the whole filesystem of %s (%s)",
+			m.bin, verb, state.IsMounted, state.MountPoint, describeMount(view.visible),
+			view.describeDMEra(state.dmEraName()), propagationHint(state.MountPoint),
 		)
 	}
 
 	return nil
 }
 
-// visibleMount returns the mount visible at mountPoint, or nil when none is.
-func (m *schelkMounter) visibleMount(mountPoint string) (*mountInfoEntry, error) {
-	mounts, err := m.readMounts()
-	if err != nil {
-		return nil, fmt.Errorf("checking mount status: %w", err)
-	}
-
-	return topMountAt(mounts, filepath.Clean(mountPoint)), nil
+// mountPointView is what the schelk mount point shows and which device schelk
+// mounts there.
+type mountPointView struct {
+	// visible is the mount visible at the mount point, nil when none is.
+	visible *mountInfoEntry
+	// dmEra is the state's dm-era device, valid when dmEraLive is set.
+	dmEra     dmDevice
+	dmEraLive bool
 }
 
-// isSchelkVolume reports whether mount v is the schelk volume of state: the
-// whole filesystem of the dm-era device, identified by v's device number,
-// whose device-mapper name must be state's dm_era_name. The mount's source
-// text is not trusted, since the same device can be named /dev/mapper/<name>
-// or /dev/dm-N. Any other mount at the mount point does not count, notably a
-// bind of the bare mount-point directory such as the one a container needs
-// for schelk's mount to propagate into it. A device whose dm name cannot be
-// read is not the volume.
-func (m *schelkMounter) isSchelkVolume(state *SchelkState, v *mountInfoEntry) bool {
-	if v == nil || v.Root != "/" {
+// viewMountPoint reads the mount visible at state's mount point and looks up
+// state's dm-era device.
+func (m *schelkMounter) viewMountPoint(state *SchelkState) (mountPointView, error) {
+	mounts, err := m.readMounts()
+	if err != nil {
+		return mountPointView{}, fmt.Errorf("checking mount status: %w", err)
+	}
+
+	dev, live, err := m.findDM(state.dmEraName())
+	if err != nil {
+		return mountPointView{}, fmt.Errorf(
+			"looking up dm-era device %q in sysfs, which identifies the schelk volume: %w",
+			state.dmEraName(), err,
+		)
+	}
+
+	return mountPointView{
+		visible:   topMountAt(mounts, filepath.Clean(state.MountPoint)),
+		dmEra:     dev,
+		dmEraLive: live,
+	}, nil
+}
+
+// showsVolume reports whether the visible mount is the schelk volume: the
+// whole filesystem of the live dm-era device dmEraName. The device number
+// identifies the device; the mount's source text is not trusted, since the
+// same device can be named /dev/mapper/<name> or /dev/dm-N and any filesystem
+// can claim either. Any other mount at the mount point does not count, notably
+// a bind of the bare mount-point directory such as the one a container needs
+// for schelk's mount to propagate into it.
+func (v mountPointView) showsVolume(dmEraName string) bool {
+	if v.visible == nil || v.visible.Root != "/" || !v.dmEraLive {
 		return false
 	}
 
-	name, err := m.dmName(v.MajMin)
+	if v.visible.MajMin == v.dmEra.MajMin {
+		return true
+	}
 
-	return err == nil && name == state.dmEraName()
+	// Filesystems such as btrfs report an anonymous device number (major 0)
+	// rather than the block device they are on, so only the source names it.
+	return strings.HasPrefix(v.visible.MajMin, "0:") &&
+		(v.visible.Source == "/dev/mapper/"+dmEraName || v.visible.Source == "/dev/"+v.dmEra.Kernel)
+}
+
+// describeDMEra names the dm-era device for error messages.
+func (v mountPointView) describeDMEra(dmEraName string) string {
+	if !v.dmEraLive {
+		return fmt.Sprintf("dm-era device %q", dmEraName)
+	}
+
+	return fmt.Sprintf("dm-era device %q (%s, device %s)", dmEraName, v.dmEra.Kernel, v.dmEra.MajMin)
 }
 
 // describeMount names the filesystem that mount v shows and the device it is
 // on, for error messages.
-func (m *schelkMounter) describeMount(v *mountInfoEntry) string {
+func describeMount(v *mountInfoEntry) string {
 	if v == nil {
 		return "no mount"
 	}
 
-	name, err := m.dmName(v.MajMin)
+	return fmt.Sprintf("%s %s (device %s, root %s)", v.FSType, v.Source, v.MajMin, v.Root)
+}
 
-	device := fmt.Sprintf("dm device %q", name)
-	if err != nil {
-		device = fmt.Sprintf("no dm name: %v", err)
-	}
-
-	return fmt.Sprintf("%s %s (device %s, %s, root %s)", v.FSType, v.Source, v.MajMin, device, v.Root)
+// propagationHint tells how schelk's mount reaches a container, for errors
+// about a volume that is not visible.
+func propagationHint(mountPoint string) string {
+	return fmt.Sprintf("when benchmarkoor runs in a container, schelk's mount must propagate into it, "+
+		"e.g. through an rslave bind of %q", mountPoint)
 }
 
 // SchelkLockWait bounds how long EnsureSchelkMounted waits for another schelk
