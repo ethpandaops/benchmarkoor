@@ -1,7 +1,10 @@
 package blockdev
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -34,7 +37,7 @@ func (r resolver) resolve(path string, depth int) (*Location, error) {
 
 	// The mount table is only needed to name the filesystem and to follow a
 	// virtual filesystem. A missing table does not stop a direct lookup.
-	mounts, mountErr := readMountInfo(r.mountInfo)
+	mounts, mountErr := ReadMountInfo(r.mountInfo)
 
 	// A btrfs subvolume has its own anonymous device number, which is not
 	// the number in the mount table. The mount point finds that mount.
@@ -60,7 +63,7 @@ func (r resolver) resolve(path string, depth int) (*Location, error) {
 
 		switch {
 		case mount.FSType == "overlay":
-			upper := mount.superOption("upperdir")
+			upper := mount.SuperOption("upperdir")
 			if upper == "" {
 				return nil, fmt.Errorf("%s is on an overlay mount with no upper directory", path)
 			}
@@ -118,8 +121,8 @@ func (r resolver) sourceDevice(source string) (uint32, uint32, error) {
 
 	// A device-mapper node has its dm name, not its kernel name.
 	if strings.HasPrefix(source, "/dev/mapper/") {
-		if dmDev := r.dmDeviceByName(name); dmDev != "" {
-			name = dmDev
+		if dmDev, ok, _ := FindDMDevice(r.sysfs, name); ok {
+			name = dmDev.Kernel
 		}
 	}
 
@@ -136,15 +139,56 @@ func (r resolver) sourceDevice(source string) (uint32, uint32, error) {
 	return sysMajor, sysMinor, nil
 }
 
-// dmDeviceByName returns the kernel name ("dm-0") of a device-mapper device.
-func (r resolver) dmDeviceByName(dmName string) string {
-	matches, _ := filepath.Glob(filepath.Join(r.sysfs, "block", "dm-*", "dm", "name"))
+// DMDevice is a device-mapper device as sysfs lists it.
+type DMDevice struct {
+	Kernel string // kernel name, such as "dm-0"
+	MajMin string // device number, "major:minor"
+}
 
-	for _, match := range matches {
-		if readString(match) == dmName {
-			return filepath.Base(filepath.Dir(filepath.Dir(match)))
-		}
+// FindDMDevice returns the device-mapper device that sysfs lists under the dm
+// name, and whether one exists. It fails when sysfs cannot be listed, so that
+// a namespace without sysfs is not mistaken for a host without the device.
+// Device-mapper devices that are not the one asked for come and go: one whose
+// name cannot be read (ENOENT once removed, EIO while it is torn down) is
+// skipped, and the first such error is returned only when no device matches,
+// since that device may have been the one asked for.
+func FindDMDevice(sysfs, name string) (DMDevice, bool, error) {
+	blockDir := filepath.Join(sysfs, "block")
+
+	entries, err := os.ReadDir(blockDir)
+	if err != nil {
+		return DMDevice{}, false, fmt.Errorf("listing block devices: %w", err)
 	}
 
-	return ""
+	var readErr error
+
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), "dm-") {
+			continue
+		}
+
+		dir := filepath.Join(blockDir, e.Name())
+
+		data, err := os.ReadFile(filepath.Join(dir, "dm", "name"))
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) && readErr == nil {
+				readErr = fmt.Errorf("reading dm name of %s: %w", e.Name(), err)
+			}
+
+			continue
+		}
+
+		if strings.TrimSpace(string(data)) != name {
+			continue
+		}
+
+		dev, err := os.ReadFile(filepath.Join(dir, "dev"))
+		if err != nil {
+			return DMDevice{}, false, fmt.Errorf("reading device number of %s: %w", e.Name(), err)
+		}
+
+		return DMDevice{Kernel: e.Name(), MajMin: strings.TrimSpace(string(dev))}, true, nil
+	}
+
+	return DMDevice{}, false, readErr
 }

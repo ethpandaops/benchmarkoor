@@ -2,12 +2,16 @@ package datadir
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/ethpandaops/benchmarkoor/pkg/blockdev"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -76,6 +80,508 @@ func TestEnsureSchelkMounted_NoMountPoint(t *testing.T) {
 	err := EnsureSchelkMounted(context.Background(), nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no mount_point")
+}
+
+// Mount table fixtures. The base bind is a container's bind of the bare
+// /schelk directory from the host root filesystem, which the container needs
+// so that schelk's later mount propagates in. The volume lines are schelk's
+// dm-era filesystem: mounted on the host, or propagated over the base bind.
+const (
+	rootMount             = "1 0 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw"
+	baseBindMount         = "100 1 8:1 /schelk /schelk rw,relatime master:1 - ext4 /dev/sda1 rw"
+	hostVolumeMount       = "200 1 253:0 / /schelk rw,noatime shared:2 - ext4 /dev/mapper/bench_era rw"
+	propagatedVolumeMount = "201 100 253:0 / /schelk rw,noatime master:2 - ext4 /dev/mapper/bench_era rw"
+	// overVolumeMount is a bind of a host directory stacked on the volume.
+	overVolumeMount = "300 201 8:1 /other /schelk rw,relatime - ext4 /dev/sda1 rw"
+	// spoofedSourceMount names the volume's /dev/mapper path as its source but
+	// is a filesystem on a plain disk partition, not the dm-era device.
+	spoofedSourceMount = "200 1 8:2 / /schelk rw,relatime shared:2 - ext4 /dev/mapper/bench_era rw"
+	// otherDMVolumeMount is the whole filesystem of another dm device.
+	otherDMVolumeMount = "200 1 253:2 / /schelk rw,noatime shared:2 - ext4 /dev/mapper/other_era rw"
+)
+
+// fakeDMDevices are the device-mapper devices that sysfs lists by dm name.
+var fakeDMDevices = map[string]blockdev.DMDevice{
+	"bench_era": {Kernel: "dm-0", MajMin: "253:0"},
+	"my_era":    {Kernel: "dm-1", MajMin: "253:1"},
+	"other_era": {Kernel: "dm-2", MajMin: "253:2"},
+}
+
+func mountTable(lines ...string) string {
+	return strings.Join(lines, "\n") + "\n"
+}
+
+// schelkView is what schelk's state file and the mount table show.
+type schelkView struct {
+	state     *SchelkState
+	stateErr  error
+	mounts    string
+	mountsErr error
+	// dmGone hides every dm device, as after a reboot or a crash.
+	dmGone bool
+}
+
+// fakeSchelkHost stands in for schelk and the kernel: it serves the before
+// view until `schelk mount` or `schelk restore` runs, and the after view from
+// then on.
+type fakeSchelkHost struct {
+	before, after schelkView
+	mountErr      error
+	mountCalls    int
+	restoreErr    error
+	restoreCalls  int
+}
+
+func (f *fakeSchelkHost) view() schelkView {
+	if f.mountCalls > 0 || f.restoreCalls > 0 {
+		return f.after
+	}
+
+	return f.before
+}
+
+func (f *fakeSchelkHost) mounter() *schelkMounter {
+	return &schelkMounter{
+		bin:       "schelk",
+		statePath: "/var/lib/schelk/state.json",
+		readState: func() (*SchelkState, error) {
+			v := f.view()
+
+			return v.state, v.stateErr
+		},
+		readMounts: func() ([]blockdev.MountEntry, error) {
+			v := f.view()
+			if v.mountsErr != nil {
+				return nil, v.mountsErr
+			}
+
+			return blockdev.ParseMountInfo(v.mounts), nil
+		},
+		findDM: func(name string) (blockdev.DMDevice, bool, error) {
+			if f.view().dmGone {
+				return blockdev.DMDevice{}, false, nil
+			}
+
+			dev, ok := fakeDMDevices[name]
+
+			return dev, ok, nil
+		},
+		mount: func(context.Context) error {
+			f.mountCalls++
+
+			return f.mountErr
+		},
+		restore: func(context.Context) error {
+			f.restoreCalls++
+
+			return f.restoreErr
+		},
+	}
+}
+
+func TestEnsureSchelkMounted(t *testing.T) {
+	unmounted := &SchelkState{MountPoint: "/schelk"}
+	mounted := &SchelkState{MountPoint: "/schelk", IsMounted: true}
+
+	tests := []struct {
+		name           string
+		before, after  schelkView
+		mountErr       error
+		wantMountCalls int
+		wantErr        string
+	}{
+		{
+			name:           "unmounted with a container base bind mounts over it",
+			before:         schelkView{state: unmounted, mounts: mountTable(rootMount, baseBindMount)},
+			after:          schelkView{state: mounted, mounts: mountTable(rootMount, baseBindMount, propagatedVolumeMount)},
+			wantMountCalls: 1,
+		},
+		{
+			name:           "unmounted with nothing at the mount point mounts",
+			before:         schelkView{state: unmounted, mounts: mountTable(rootMount)},
+			after:          schelkView{state: mounted, mounts: mountTable(rootMount, hostVolumeMount)},
+			wantMountCalls: 1,
+		},
+		{
+			name:   "mounted on the host does not mount",
+			before: schelkView{state: mounted, mounts: mountTable(rootMount, hostVolumeMount)},
+		},
+		{
+			name:   "mounted and propagated over the base bind does not mount",
+			before: schelkView{state: mounted, mounts: mountTable(rootMount, baseBindMount, propagatedVolumeMount)},
+		},
+		{
+			name:    "mounted but a non-dm filesystem claims the volume's source is not visible",
+			before:  schelkView{state: mounted, mounts: mountTable(rootMount, spoofedSourceMount)},
+			wantErr: "does not reach this mount namespace",
+		},
+		{
+			name:    "mounted but another dm device is visible is not visible",
+			before:  schelkView{state: mounted, mounts: mountTable(rootMount, otherDMVolumeMount)},
+			wantErr: "does not reach this mount namespace",
+		},
+		{
+			// The host mounted the volume, but it did not propagate here: running
+			// full-recover would be wrong (schelk refuses it for a live device).
+			name:    "mounted on the host but only the base bind is visible points at propagation",
+			before:  schelkView{state: mounted, mounts: mountTable(rootMount, baseBindMount)},
+			wantErr: "rslave bind",
+		},
+		{
+			name:    "mounted but the dm-era device is gone is inconsistent",
+			before:  schelkView{state: mounted, mounts: mountTable(rootMount), dmGone: true},
+			wantErr: "full-recover",
+		},
+		{
+			name:    "mounted but the dm-era device is gone under a base bind is inconsistent",
+			before:  schelkView{state: mounted, mounts: mountTable(rootMount, baseBindMount), dmGone: true},
+			wantErr: "full-recover",
+		},
+		{
+			name:           "mount succeeds but only the base bind is visible after it",
+			before:         schelkView{state: unmounted, mounts: mountTable(rootMount, baseBindMount)},
+			after:          schelkView{state: mounted, mounts: mountTable(rootMount, baseBindMount)},
+			wantMountCalls: 1,
+			wantErr:        "reported success",
+		},
+		{
+			name:           "mount succeeds but state still says unmounted",
+			before:         schelkView{state: unmounted, mounts: mountTable(rootMount)},
+			after:          schelkView{state: unmounted, mounts: mountTable(rootMount, hostVolumeMount)},
+			wantMountCalls: 1,
+			wantErr:        "reported success",
+		},
+		{
+			name:           "mount failure fails closed",
+			before:         schelkView{state: unmounted, mounts: mountTable(rootMount, baseBindMount)},
+			mountErr:       errors.New("`schelk mount` failed: exit status 1 (output: boom)"),
+			wantMountCalls: 1,
+			wantErr:        "boom",
+		},
+		{
+			name:    "unreadable state fails without mounting",
+			before:  schelkView{stateErr: errors.New("parsing state.json: unexpected end of JSON input")},
+			wantErr: "unexpected end of JSON input",
+		},
+		{
+			name:    "unreadable mount table fails",
+			before:  schelkView{state: mounted, mountsErr: errors.New("no procfs")},
+			wantErr: "no procfs",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			host := &fakeSchelkHost{before: tt.before, after: tt.after, mountErr: tt.mountErr}
+
+			err := host.mounter().ensureMounted(context.Background())
+
+			assert.Equal(t, tt.wantMountCalls, host.mountCalls, "schelk mount calls")
+
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+
+				return
+			}
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
+}
+
+// TestSchelkRestoreVerification covers the check after `schelk restore` that
+// both RestoreSchelk and the provider's Prepare run: the state must say mounted
+// and the mount point must show the volume, not whatever else is mounted there.
+func TestSchelkRestoreVerification(t *testing.T) {
+	unmounted := &SchelkState{MountPoint: "/schelk"}
+	mounted := &SchelkState{MountPoint: "/schelk", IsMounted: true}
+
+	tests := []struct {
+		name             string
+		before, after    schelkView
+		restoreErr       error
+		wantRestoreCalls int
+		wantErr          string
+	}{
+		{
+			name:             "restored volume visible on the host",
+			before:           schelkView{state: unmounted, mounts: mountTable(rootMount)},
+			after:            schelkView{state: mounted, mounts: mountTable(rootMount, hostVolumeMount)},
+			wantRestoreCalls: 1,
+		},
+		{
+			name:             "restored volume propagated over the base bind",
+			before:           schelkView{state: unmounted, mounts: mountTable(rootMount, baseBindMount)},
+			after:            schelkView{state: mounted, mounts: mountTable(rootMount, baseBindMount, propagatedVolumeMount)},
+			wantRestoreCalls: 1,
+		},
+		{
+			name:             "another dm device visible after restore",
+			before:           schelkView{state: unmounted, mounts: mountTable(rootMount)},
+			after:            schelkView{state: mounted, mounts: mountTable(rootMount, otherDMVolumeMount)},
+			wantRestoreCalls: 1,
+			wantErr:          "reported success",
+		},
+		{
+			name:             "dirty mounted volume restored in place",
+			before:           schelkView{state: mounted, mounts: mountTable(rootMount, hostVolumeMount)},
+			after:            schelkView{state: mounted, mounts: mountTable(rootMount, hostVolumeMount)},
+			wantRestoreCalls: 1,
+		},
+		{
+			name:             "only the base bind is visible after restore",
+			before:           schelkView{state: unmounted, mounts: mountTable(rootMount, baseBindMount)},
+			after:            schelkView{state: mounted, mounts: mountTable(rootMount, baseBindMount)},
+			wantRestoreCalls: 1,
+			wantErr:          "reported success",
+		},
+		{
+			name:   "volume hidden by a mount over it after restore",
+			before: schelkView{state: unmounted, mounts: mountTable(rootMount, baseBindMount)},
+			after: schelkView{state: mounted, mounts: mountTable(
+				rootMount, baseBindMount, propagatedVolumeMount, overVolumeMount)},
+			wantRestoreCalls: 1,
+			wantErr:          "reported success",
+		},
+		{
+			name:             "state still says unmounted after restore",
+			before:           schelkView{state: unmounted, mounts: mountTable(rootMount)},
+			after:            schelkView{state: unmounted, mounts: mountTable(rootMount, hostVolumeMount)},
+			wantRestoreCalls: 1,
+			wantErr:          "reported success",
+		},
+		{
+			name:             "restore failure fails closed",
+			before:           schelkView{state: unmounted, mounts: mountTable(rootMount, baseBindMount)},
+			restoreErr:       errors.New("`schelk restore` failed: exit status 1 (output: boom)"),
+			wantRestoreCalls: 1,
+			wantErr:          "boom",
+		},
+		{
+			name:    "unreadable state fails without restoring",
+			before:  schelkView{stateErr: errors.New("parsing state.json: unexpected end of JSON input")},
+			wantErr: "unexpected end of JSON input",
+		},
+		{
+			name:    "no mount point fails without restoring",
+			before:  schelkView{state: &SchelkState{}},
+			wantErr: "no mount_point",
+		},
+		{
+			name:             "unreadable mount table after restore fails",
+			before:           schelkView{state: unmounted, mounts: mountTable(rootMount)},
+			after:            schelkView{state: mounted, mountsErr: errors.New("no procfs")},
+			wantRestoreCalls: 1,
+			wantErr:          "no procfs",
+		},
+	}
+
+	// Both callers run `schelk restore` and then the same verification.
+	callers := []struct {
+		name string
+		run  func(t *testing.T, m *schelkMounter) error
+	}{
+		{
+			name: "RestoreSchelk",
+			run: func(_ *testing.T, m *schelkMounter) error {
+				return m.restoreBaseline(context.Background())
+			},
+		},
+		{
+			name: "Prepare",
+			run: func(t *testing.T, m *schelkMounter) error {
+				t.Helper()
+
+				p := testSchelkProvider(m)
+
+				prepared, err := p.Prepare(context.Background(), &ProviderConfig{
+					InstanceID: "test",
+					SourceDir:  "/schelk/data",
+				})
+				if err == nil {
+					assert.Equal(t, "/schelk/data", prepared.MountPath)
+				}
+
+				return err
+			},
+		},
+	}
+
+	for _, caller := range callers {
+		for _, tt := range tests {
+			t.Run(caller.name+"/"+tt.name, func(t *testing.T) {
+				host := &fakeSchelkHost{before: tt.before, after: tt.after, restoreErr: tt.restoreErr}
+
+				err := caller.run(t, host.mounter())
+
+				assert.Equal(t, tt.wantRestoreCalls, host.restoreCalls, "schelk restore calls")
+				assert.Zero(t, host.mountCalls, "schelk mount calls")
+
+				if tt.wantErr == "" {
+					require.NoError(t, err)
+
+					return
+				}
+
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+			})
+		}
+	}
+}
+
+func TestSchelkProviderPrepare_SourceOutsideMountPoint(t *testing.T) {
+	host := &fakeSchelkHost{
+		before: schelkView{state: &SchelkState{MountPoint: "/schelk"}, mounts: mountTable(rootMount)},
+	}
+
+	_, err := testSchelkProvider(host.mounter()).Prepare(context.Background(), &ProviderConfig{
+		InstanceID: "test",
+		SourceDir:  "/elsewhere/data",
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "is not under schelk mount point")
+	assert.Zero(t, host.restoreCalls, "schelk restore calls")
+}
+
+// testSchelkProvider returns a schelk provider that uses m instead of the real
+// schelk, state file and mount table, and discards its logs.
+func testSchelkProvider(m *schelkMounter) *schelkProvider {
+	log := logrus.New()
+	log.SetOutput(io.Discard)
+
+	return &schelkProvider{
+		log:        log,
+		newMounter: func(logrus.FieldLogger) *schelkMounter { return m },
+	}
+}
+
+func TestShowsVolume(t *testing.T) {
+	benchEra := fakeDMDevices["bench_era"]
+
+	tests := []struct {
+		name  string
+		dmEra string
+		mount *blockdev.MountEntry
+		want  bool
+	}{
+		{
+			name:  "whole filesystem of the dm-era device",
+			mount: &blockdev.MountEntry{MajMin: "253:0", Root: "/", Source: "/dev/mapper/bench_era"},
+			want:  true,
+		},
+		{
+			name:  "dm node spelling of the source",
+			mount: &blockdev.MountEntry{MajMin: "253:0", Root: "/", Source: "/dev/dm-0"},
+			want:  true,
+		},
+		{
+			name:  "source text of the volume on a non-dm device",
+			mount: &blockdev.MountEntry{MajMin: "8:2", Root: "/", Source: "/dev/mapper/bench_era"},
+		},
+		{
+			name:  "another dm device",
+			mount: &blockdev.MountEntry{MajMin: "253:2", Root: "/", Source: "/dev/mapper/other_era"},
+		},
+		{
+			name:  "bind of the bare mount-point directory",
+			mount: &blockdev.MountEntry{MajMin: "8:1", Root: "/schelk", Source: "/dev/sda1"},
+		},
+		{
+			name:  "bind of a directory inside the volume",
+			mount: &blockdev.MountEntry{MajMin: "253:0", Root: "/tier", Source: "/dev/mapper/bench_era"},
+		},
+		{
+			name: "nothing mounted",
+		},
+		{
+			name: "btrfs reports an anonymous device and names the volume as its source",
+			mount: &blockdev.MountEntry{
+				MajMin: "0:45", Root: "/", FSType: "btrfs", Source: "/dev/mapper/bench_era", SuperOptions: "rw,subvol=/",
+			},
+			want: true,
+		},
+		{
+			name: "btrfs names the volume by its dm node",
+			mount: &blockdev.MountEntry{
+				MajMin: "0:45", Root: "/", FSType: "btrfs", Source: "/dev/dm-0", SuperOptions: "rw,subvol=/",
+			},
+			want: true,
+		},
+		{
+			name: "btrfs subvolume mount of the volume",
+			mount: &blockdev.MountEntry{
+				MajMin: "0:46", Root: "/@", FSType: "btrfs", Source: "/dev/mapper/bench_era", SuperOptions: "rw,subvolid=256,subvol=/@",
+			},
+			want: true,
+		},
+		{
+			name: "bind of a directory inside a btrfs subvolume",
+			mount: &blockdev.MountEntry{
+				MajMin: "0:46", Root: "/@/data", FSType: "btrfs", Source: "/dev/mapper/bench_era", SuperOptions: "rw,subvolid=256,subvol=/@",
+			},
+		},
+		{
+			name: "btrfs naming another source",
+			mount: &blockdev.MountEntry{
+				MajMin: "0:45", Root: "/", FSType: "btrfs", Source: "/dev/mapper/other_era", SuperOptions: "rw,subvol=/",
+			},
+		},
+		{
+			name:  "non-btrfs anonymous filesystem naming the volume as its source",
+			mount: &blockdev.MountEntry{MajMin: "0:31", Root: "/", FSType: "tmpfs", Source: "/dev/mapper/bench_era"},
+		},
+		{
+			name:  "non-btrfs root matching a subvol option is not the whole filesystem",
+			mount: &blockdev.MountEntry{MajMin: "253:0", Root: "/@", FSType: "ext4", SuperOptions: "rw,subvol=/@"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v := mountPointView{visible: tt.mount, dmEra: benchEra, dmEraLive: true}
+			assert.Equal(t, tt.want, v.showsVolume("bench_era"))
+		})
+	}
+
+	t.Run("no live dm-era device", func(t *testing.T) {
+		v := mountPointView{visible: &blockdev.MountEntry{MajMin: "253:0", Root: "/", Source: "/dev/mapper/bench_era"}}
+		assert.False(t, v.showsVolume("bench_era"))
+	})
+}
+
+func TestEnsureSchelkMounted_UnreadableSysfsFailsClosed(t *testing.T) {
+	host := &fakeSchelkHost{before: schelkView{
+		state:  &SchelkState{MountPoint: "/schelk", IsMounted: true},
+		mounts: mountTable(rootMount, hostVolumeMount),
+	}}
+	m := host.mounter()
+	m.findDM = func(string) (blockdev.DMDevice, bool, error) {
+		return blockdev.DMDevice{}, false, errors.New("sysfs not mounted")
+	}
+
+	err := m.ensureMounted(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "sysfs not mounted")
+	assert.NotContains(t, err.Error(), "full-recover", "an unreadable sysfs is not a crash")
+}
+
+func TestReadSchelkState_DMEraName(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	data := `{"mount_point":"/schelk","is_mounted":true,"dm_era_name":"my_era","fstype":"ext4"}`
+	require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+
+	state, err := ReadSchelkState(path)
+	require.NoError(t, err)
+	assert.Equal(t, "my_era", state.dmEraName())
+
+	// State files that predate dm_era_name use schelk's default device name.
+	writeSchelkState(t, "/schelk")
+
+	state, err = ReadSchelkState(SchelkStatePath())
+	require.NoError(t, err)
+	assert.Equal(t, "bench_era", state.dmEraName())
 }
 
 func TestRestoreSchelk_NoMountPoint(t *testing.T) {
