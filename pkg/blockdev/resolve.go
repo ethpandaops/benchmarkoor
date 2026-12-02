@@ -63,7 +63,7 @@ func (r resolver) resolve(path string, depth int) (*Location, error) {
 
 		switch {
 		case mount.FSType == "overlay":
-			upper := mount.superOption("upperdir")
+			upper := mount.SuperOption("upperdir")
 			if upper == "" {
 				return nil, fmt.Errorf("%s is on an overlay mount with no upper directory", path)
 			}
@@ -147,9 +147,11 @@ type DMDevice struct {
 
 // FindDMDevice returns the device-mapper device that sysfs lists under the dm
 // name, and whether one exists. It fails when sysfs cannot be listed, so that
-// a namespace without sysfs is not mistaken for a host without the device. A
-// device that disappears while it is being read is skipped: device-mapper
-// devices that are not the one asked for come and go.
+// a namespace without sysfs is not mistaken for a host without the device.
+// Device-mapper devices that are not the one asked for come and go: one whose
+// name cannot be read (ENOENT once removed, EIO while it is torn down) is
+// skipped, and the first such error is returned only when no device matches,
+// since that device may have been the one asked for.
 func FindDMDevice(sysfs, name string) (DMDevice, bool, error) {
 	blockDir := filepath.Join(sysfs, "block")
 
@@ -157,6 +159,8 @@ func FindDMDevice(sysfs, name string) (DMDevice, bool, error) {
 	if err != nil {
 		return DMDevice{}, false, fmt.Errorf("listing block devices: %w", err)
 	}
+
+	var readErr error
 
 	for _, e := range entries {
 		if !strings.HasPrefix(e.Name(), "dm-") {
@@ -166,12 +170,12 @@ func FindDMDevice(sysfs, name string) (DMDevice, bool, error) {
 		dir := filepath.Join(blockDir, e.Name())
 
 		data, err := os.ReadFile(filepath.Join(dir, "dm", "name"))
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-
 		if err != nil {
-			return DMDevice{}, false, fmt.Errorf("reading dm name of %s: %w", e.Name(), err)
+			if !errors.Is(err, fs.ErrNotExist) && readErr == nil {
+				readErr = fmt.Errorf("reading dm name of %s: %w", e.Name(), err)
+			}
+
+			continue
 		}
 
 		if strings.TrimSpace(string(data)) != name {
@@ -186,5 +190,5 @@ func FindDMDevice(sysfs, name string) (DMDevice, bool, error) {
 		return DMDevice{Kernel: e.Name(), MajMin: strings.TrimSpace(string(dev))}, true, nil
 	}
 
-	return DMDevice{}, false, nil
+	return DMDevice{}, false, readErr
 }

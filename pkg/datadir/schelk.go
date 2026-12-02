@@ -521,14 +521,24 @@ func (m *schelkMounter) viewMountPoint(state *SchelkState) (mountPointView, erro
 }
 
 // showsVolume reports whether the visible mount is the schelk volume: the
-// whole filesystem of the live dm-era device dmEraName. The device number
+// whole filesystem of the live dm-era device dmEraName (for btrfs, the whole
+// subvolume that the mount selects). The device number
 // identifies the device; the mount's source text is not trusted, since the
 // same device can be named /dev/mapper/<name> or /dev/dm-N and any filesystem
 // can claim either. Any other mount at the mount point does not count, notably
 // a bind of the bare mount-point directory such as the one a container needs
 // for schelk's mount to propagate into it.
 func (v mountPointView) showsVolume(dmEraName string) bool {
-	if v.visible == nil || v.visible.Root != "/" || !v.dmEraLive {
+	if v.visible == nil || !v.dmEraLive {
+		return false
+	}
+
+	btrfs := v.visible.FSType == "btrfs"
+
+	// A btrfs mount of a subvolume (subvol=/@) shows the subvolume as its
+	// root. Any other root is a bind of a directory inside the volume.
+	whole := v.visible.Root == "/" || (btrfs && v.visible.Root == v.visible.SuperOption("subvol"))
+	if !whole {
 		return false
 	}
 
@@ -536,12 +546,11 @@ func (v mountPointView) showsVolume(dmEraName string) bool {
 		return true
 	}
 
-	// Filesystems such as btrfs report an anonymous device number (major 0)
-	// rather than the block device they are on, so only the source names it.
-	// This trusts the source text: a virtual filesystem mounted with the
-	// volume's device path as its source would pass. Only a deliberate mount
-	// does that, and a mount point that the volume shows is not one.
-	return strings.HasPrefix(v.visible.MajMin, "0:") &&
+	// btrfs reports an anonymous device number rather than the block device
+	// it is on, so only the source names that device. This trusts the source
+	// text, so it is limited to btrfs: another filesystem type naming the
+	// volume's device as its source, such as a tmpfs, does not pass.
+	return btrfs &&
 		(v.visible.Source == "/dev/mapper/"+dmEraName || v.visible.Source == "/dev/"+v.dmEra.Kernel)
 }
 

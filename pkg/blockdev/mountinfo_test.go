@@ -75,10 +75,20 @@ func TestVisibleMountAt(t *testing.T) {
 	over := MountEntry{ID: "300", ParentID: "201", Root: "/other", MountPoint: "/schelk"}
 	child := MountEntry{ID: "400", ParentID: "201", Root: "/", MountPoint: "/schelk/sub"}
 
+	// A volume at /mnt/bench/schelk and mounts over its ancestors.
+	deepVolume := MountEntry{ID: "210", ParentID: "1", Root: "/", MountPoint: "/mnt/bench/schelk"}
+	overParent := MountEntry{ID: "310", ParentID: "1", Root: "/elsewhere", MountPoint: "/mnt/bench"}
+	volumeOnCover := MountEntry{ID: "211", ParentID: "310", Root: "/", MountPoint: "/mnt/bench/schelk"}
+	sibling := MountEntry{ID: "320", ParentID: "1", Root: "/", MountPoint: "/mnt/other"}
+	mnt := MountEntry{ID: "50", ParentID: "1", Root: "/", MountPoint: "/mnt"}
+	volumeOnMnt := MountEntry{ID: "212", ParentID: "50", Root: "/", MountPoint: "/mnt/bench/schelk"}
+	overMnt := MountEntry{ID: "60", ParentID: "50", Root: "/", MountPoint: "/mnt"}
+
 	tests := []struct {
-		name    string
-		entries []MountEntry
-		want    *MountEntry
+		name       string
+		entries    []MountEntry
+		mountPoint string // default /schelk
+		want       *MountEntry
 	}{
 		{name: "nothing mounted there", entries: []MountEntry{root}, want: nil},
 		{name: "single mount", entries: []MountEntry{root, base}, want: &base},
@@ -86,11 +96,32 @@ func TestVisibleMountAt(t *testing.T) {
 		{name: "stacking follows parents, not line order", entries: []MountEntry{root, volume, base}, want: &volume},
 		{name: "mount over the volume hides it", entries: []MountEntry{root, base, volume, over}, want: &over},
 		{name: "mount below the mount point does not count", entries: []MountEntry{root, base, volume, child}, want: &volume},
+		{
+			name: "mount over an ancestor directory hides the volume", mountPoint: "/mnt/bench/schelk",
+			entries: []MountEntry{root, deepVolume, overParent}, want: nil,
+		},
+		{
+			name: "volume mounted after the ancestor mount is on top of it", mountPoint: "/mnt/bench/schelk",
+			entries: []MountEntry{root, overParent, volumeOnCover}, want: &volumeOnCover,
+		},
+		{
+			name: "mount over a sibling directory does not hide the volume", mountPoint: "/mnt/bench/schelk",
+			entries: []MountEntry{root, deepVolume, sibling}, want: &deepVolume,
+		},
+		{
+			name: "mount stacked on an ancestor mount hides the volume", mountPoint: "/mnt/bench/schelk",
+			entries: []MountEntry{root, mnt, volumeOnMnt, overMnt}, want: nil,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, VisibleMountAt(tt.entries, "/schelk"))
+			mountPoint := tt.mountPoint
+			if mountPoint == "" {
+				mountPoint = "/schelk"
+			}
+
+			assert.Equal(t, tt.want, VisibleMountAt(tt.entries, mountPoint))
 		})
 	}
 }
@@ -119,6 +150,19 @@ func TestFindDMDevice(t *testing.T) {
 	_, ok, err = FindDMDevice(sysfs, "my_era")
 	require.NoError(t, err)
 	assert.False(t, ok, "no dm device has that name")
+
+	// A dm device that is torn down reads EIO rather than ENOENT. Simulate an
+	// unreadable name with a directory in its place, sorting before dm-3.
+	require.NoError(t, os.MkdirAll(filepath.Join(sysfs, "block", "dm-2", "dm", "name"), 0o755))
+
+	dev, ok, err = FindDMDevice(sysfs, "bench_era")
+	require.NoError(t, err, "an unreadable unrelated device does not hide the match")
+	assert.True(t, ok)
+	assert.Equal(t, DMDevice{Kernel: "dm-3", MajMin: "253:3"}, dev)
+
+	_, ok, err = FindDMDevice(sysfs, "my_era")
+	require.Error(t, err, "without a match, the unreadable device may have been it")
+	assert.False(t, ok)
 
 	_, _, err = FindDMDevice(filepath.Join(sysfs, "missing"), "bench_era")
 	require.Error(t, err, "an unreadable sysfs is an error, not a missing device")

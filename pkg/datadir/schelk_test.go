@@ -496,22 +496,45 @@ func TestShowsVolume(t *testing.T) {
 			name: "nothing mounted",
 		},
 		{
-			name:  "btrfs reports an anonymous device and names the volume as its source",
-			mount: &blockdev.MountEntry{MajMin: "0:45", Root: "/", Source: "/dev/mapper/bench_era"},
-			want:  true,
+			name: "btrfs reports an anonymous device and names the volume as its source",
+			mount: &blockdev.MountEntry{
+				MajMin: "0:45", Root: "/", FSType: "btrfs", Source: "/dev/mapper/bench_era", SuperOptions: "rw,subvol=/",
+			},
+			want: true,
 		},
 		{
-			name:  "btrfs names the volume by its dm node",
-			mount: &blockdev.MountEntry{MajMin: "0:45", Root: "/", Source: "/dev/dm-0"},
-			want:  true,
+			name: "btrfs names the volume by its dm node",
+			mount: &blockdev.MountEntry{
+				MajMin: "0:45", Root: "/", FSType: "btrfs", Source: "/dev/dm-0", SuperOptions: "rw,subvol=/",
+			},
+			want: true,
 		},
 		{
-			name:  "anonymous device naming another source",
-			mount: &blockdev.MountEntry{MajMin: "0:45", Root: "/", Source: "/dev/mapper/other_era"},
+			name: "btrfs subvolume mount of the volume",
+			mount: &blockdev.MountEntry{
+				MajMin: "0:46", Root: "/@", FSType: "btrfs", Source: "/dev/mapper/bench_era", SuperOptions: "rw,subvolid=256,subvol=/@",
+			},
+			want: true,
 		},
 		{
-			name:  "anonymous device of a non-block filesystem",
-			mount: &blockdev.MountEntry{MajMin: "0:31", Root: "/", Source: "tmpfs"},
+			name: "bind of a directory inside a btrfs subvolume",
+			mount: &blockdev.MountEntry{
+				MajMin: "0:46", Root: "/@/data", FSType: "btrfs", Source: "/dev/mapper/bench_era", SuperOptions: "rw,subvolid=256,subvol=/@",
+			},
+		},
+		{
+			name: "btrfs naming another source",
+			mount: &blockdev.MountEntry{
+				MajMin: "0:45", Root: "/", FSType: "btrfs", Source: "/dev/mapper/other_era", SuperOptions: "rw,subvol=/",
+			},
+		},
+		{
+			name:  "non-btrfs anonymous filesystem naming the volume as its source",
+			mount: &blockdev.MountEntry{MajMin: "0:31", Root: "/", FSType: "tmpfs", Source: "/dev/mapper/bench_era"},
+		},
+		{
+			name:  "non-btrfs root matching a subvol option is not the whole filesystem",
+			mount: &blockdev.MountEntry{MajMin: "253:0", Root: "/@", FSType: "ext4", SuperOptions: "rw,subvol=/@"},
 		},
 	}
 

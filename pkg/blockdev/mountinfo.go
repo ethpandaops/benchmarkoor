@@ -25,9 +25,9 @@ type MountEntry struct {
 	SuperOptions string
 }
 
-// superOption returns the value of key in the superblock options, e.g. the
+// SuperOption returns the value of key in the superblock options, e.g. the
 // "upperdir" of an overlay mount.
-func (m MountEntry) superOption(key string) string {
+func (m MountEntry) SuperOption(key string) string {
 	for opt := range strings.SplitSeq(m.SuperOptions, ",") {
 		if value, ok := strings.CutPrefix(opt, key+"="); ok {
 			return value
@@ -103,28 +103,83 @@ func findMount(entries []MountEntry, majMin string) *MountEntry {
 	return nil
 }
 
-// VisibleMountAt returns the mount that is visible at mountPoint, or nil when
-// nothing is mounted there. Mounts can stack on one mount point, e.g. a
-// filesystem propagated over a container's bind of the bare directory. The
-// visible one is the mount that no other mount at that point is attached to.
+// VisibleMountAt returns the mount that a path lookup of mountPoint reaches,
+// or nil when none of the mounts at mountPoint is reachable. Mounts can stack
+// on one mount point, e.g. a filesystem propagated over a container's bind of
+// the bare directory: only the top of the stack is visible. A mount is also
+// hidden when a mount over one of its ancestor directories covers the path to
+// it, even though mountinfo still lists it.
 func VisibleMountAt(entries []MountEntry, mountPoint string) *MountEntry {
-	var top *MountEntry
-
 	for i := range entries {
 		m := &entries[i]
-		if m.MountPoint != mountPoint {
-			continue
-		}
-
-		covered := slices.ContainsFunc(entries, func(e MountEntry) bool {
-			return e.MountPoint == m.MountPoint && e.ParentID == m.ID && e.ID != m.ID
-		})
-		if !covered {
-			top = m
+		if m.MountPoint == mountPoint && reachable(entries, m) {
+			return m
 		}
 	}
 
-	return top
+	return nil
+}
+
+// reachable reports whether path lookup reaches mount m: walking from m up
+// its parents, no mount is stacked on a mount of the chain, and no other mount
+// on a parent covers a directory between that parent and its child in the
+// chain. A parent that mountinfo does not list (the root of the namespace, or
+// a mount outside a chroot) ends the walk.
+func reachable(entries []MountEntry, m *MountEntry) bool {
+	// child is the mount of the chain stacked on or below m; it is how the
+	// lookup gets past m, so it does not hide anything.
+	child := ""
+
+	for range entries {
+		if coveredAt(entries, m, child) {
+			return false
+		}
+
+		parent := mountByID(entries, m.ParentID)
+		if parent == nil || parent.ID == m.ID {
+			return true
+		}
+
+		hidden := slices.ContainsFunc(entries, func(e MountEntry) bool {
+			return e.ID != m.ID && e.ParentID == parent.ID && e.MountPoint != parent.MountPoint &&
+				isStrictAncestor(e.MountPoint, m.MountPoint)
+		})
+		if hidden {
+			return false
+		}
+
+		child, m = m.ID, parent
+	}
+
+	// The parent links form a cycle, which a real mount table does not.
+	return false
+}
+
+// coveredAt reports whether a mount other than m and exceptID is stacked on m
+// at its mount point.
+func coveredAt(entries []MountEntry, m *MountEntry, exceptID string) bool {
+	return slices.ContainsFunc(entries, func(e MountEntry) bool {
+		return e.MountPoint == m.MountPoint && e.ParentID == m.ID && e.ID != m.ID && e.ID != exceptID
+	})
+}
+
+func mountByID(entries []MountEntry, id string) *MountEntry {
+	for i := range entries {
+		if entries[i].ID == id {
+			return &entries[i]
+		}
+	}
+
+	return nil
+}
+
+// isStrictAncestor reports whether directory dir is above path.
+func isStrictAncestor(dir, path string) bool {
+	if dir == "/" {
+		return path != "/"
+	}
+
+	return strings.HasPrefix(path, dir+"/")
 }
 
 // findMountByPath returns the mount that holds path: the entry with the

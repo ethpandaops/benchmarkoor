@@ -275,8 +275,8 @@ func TestParseMountInfo(t *testing.T) {
 	overlay := findMount(entries, "0:45")
 	require.NotNil(t, overlay)
 	assert.Equal(t, "overlay", overlay.FSType)
-	assert.Equal(t, "/data/overlay/upper", overlay.superOption("upperdir"))
-	assert.Empty(t, overlay.superOption("missing"))
+	assert.Equal(t, "/data/overlay/upper", overlay.SuperOption("upperdir"))
+	assert.Empty(t, overlay.SuperOption("missing"))
 
 	tmpfs := findMount(entries, "0:48")
 	require.NotNil(t, tmpfs)
