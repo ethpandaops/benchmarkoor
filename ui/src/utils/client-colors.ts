@@ -41,6 +41,12 @@ export const clientColors: Record<string, { bg: string; text: string; darkBg: st
     darkBg: 'dark:bg-pink-900/50',
     darkText: 'dark:text-pink-200',
   },
+  xone: {
+    bg: 'bg-cyan-100',
+    text: 'text-cyan-800',
+    darkBg: 'dark:bg-cyan-900/50',
+    darkText: 'dark:text-cyan-200',
+  },
 }
 
 /** Extract the base client name from a potentially grouped name like "geth / mainnet". */
@@ -68,6 +74,7 @@ const clientChartColors: Record<string, string> = {
   erigon: '#ef4444',
   nimbus: '#eab308',
   ethrex: '#ec4899',
+  xone: '#06b6d4',
 }
 
 const DEFAULT_CHART_COLOR = '#6b7280'

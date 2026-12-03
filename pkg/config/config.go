@@ -3413,6 +3413,7 @@ var validClients = map[string]struct{}{
 	"nimbus":     {},
 	"reth":       {},
 	"ethrex":     {},
+	"xone":       {},
 }
 
 // validDropMemoryCachesValues contains valid values for drop_memory_caches.
