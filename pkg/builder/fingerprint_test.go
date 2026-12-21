@@ -173,6 +173,7 @@ func TestStateActorFingerprint_FieldSensitivity(t *testing.T) {
 		{name: "seed", mut: func(t *config.StateActorTarget) { s := int64(2); t.Seed = &s }},
 		{name: "chain_id", mut: func(t *config.StateActorTarget) { c := int64(2); t.ChainID = &c }},
 		{name: "gas_limit", mut: func(t *config.StateActorTarget) { g := uint64(1); t.GasLimit = &g }},
+		{name: "base_fee", mut: func(t *config.StateActorTarget) { b := uint64(0); t.BaseFee = &b }},
 		{name: "timestamp", mut: func(t *config.StateActorTarget) { v := uint64(2); t.Timestamp = &v }},
 		{name: "extra_data", mut: func(t *config.StateActorTarget) { t.ExtraData = "xyz" }},
 		{name: "archive", mut: func(t *config.StateActorTarget) { f := false; t.Archive = &f }},

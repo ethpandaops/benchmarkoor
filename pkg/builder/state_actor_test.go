@@ -97,6 +97,17 @@ func TestBuildArgs(t *testing.T) {
 			},
 		},
 		{
+			// 0 is a real value (a chain whose base fee stays 0), not "unset".
+			name: "geth_zero_base_fee",
+			t:    config.StateActorTarget{Client: "geth", OutputDir: "/srv/g", TargetSize: "5GB", BaseFee: u64(0)},
+			want: []string{
+				"--db=/srv/g/geth/chaindata",
+				"--client=geth",
+				"--target-size=5GB",
+				"--base-fee=0",
+			},
+		},
+		{
 			name: "geth_archive_binary_trie_group_depth",
 			t: config.StateActorTarget{
 				Client: "geth", OutputDir: "/srv/g", TargetSize: "5GB",
