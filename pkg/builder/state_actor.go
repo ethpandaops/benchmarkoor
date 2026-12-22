@@ -477,6 +477,10 @@ func buildArgs(target *config.StateActorTarget, specPath string) []string {
 		args = append(args, fmt.Sprintf("--gas-limit=%d", *target.GasLimit))
 	}
 
+	if target.BaseFee != nil {
+		args = append(args, fmt.Sprintf("--base-fee=%d", *target.BaseFee))
+	}
+
 	if target.Timestamp != nil {
 		args = append(args, fmt.Sprintf("--timestamp=%d", *target.Timestamp))
 	}

@@ -1983,6 +1983,7 @@ Every field is also available per-target; a non-nil/non-empty value on a target 
 | `fork` | string | – | Hard fork at genesis, e.g. `prague`, `osaka`. |
 | `chain_id` | int64 | – | Genesis chain ID. |
 | `gas_limit` | uint64 | – | Genesis gas limit. |
+| `base_fee` | uint64 | – | Genesis `baseFeePerGas` in wei. `0` is passed through, for a chain whose base fee stays 0. Needs a state-actor with `--base-fee`. |
 | `timestamp` | uint64 | – | Unix seconds at genesis. |
 | `extra_data` | string | – | Hex `extraData` for the genesis block. |
 | `archive` | bool | – | Archive-mode metadata. Effective value must be limited to geth/reth, regardless of where it was set. |
@@ -2006,6 +2007,7 @@ The fields below mirror `builder.state_actor.config`; any field set here overrid
 | `fork` | string | from `config`, then latest supported by state-actor | all | Hard fork at genesis, e.g. `prague`, `osaka`. Run `state-actor --list-forks` for the current list. |
 | `chain_id` | int64 | from `config`, then `1337` (state-actor) | all | Genesis chain ID. |
 | `gas_limit` | uint64 | from `config`, then `30000000` (state-actor) | all | Genesis gas limit. |
+| `base_fee` | uint64 | from `config`, then `1000000000` (state-actor) | all | Genesis `baseFeePerGas` in wei. `0` is passed through. |
 | `timestamp` | uint64 | from `config`, then `0` (state-actor) | all | Unix seconds at genesis. |
 | `extra_data` | string | from `config`, then `""` | all | Hex `extraData` for the genesis block. |
 | `archive` | bool | from `config`, then `false` | geth, reth | Archive-mode metadata. Set `false` to opt out of a global `archive: true`. Rejected (after resolution) for every other client. |
@@ -2054,7 +2056,7 @@ By default a populated `output_dir` is skipped regardless of whether the config 
 
 The fingerprint covers the inputs that actually change the output:
 
-- **state_actor:** client, image, target_size, seed, fork, chain_id, gas_limit, timestamp, extra_data, archive, binary_trie, group_depth, and the spec **content**.
+- **state_actor:** client, image, target_size, seed, fork, chain_id, gas_limit, base_fee, timestamp, extra_data, archive, binary_trie, group_depth, and the spec **content**.
 - **eest_payloads:** filler client + image, fork, tests, filter, marker, gas/opcode values, max gas, rpc seed key, eoa start, filler extra args, datadir method, the **content** of the genesis / address-stubs / fill Dockerfile, the fork/EIP genesis overrides, and the execution-specs checkout resolved to a **commit SHA** (via `git ls-remote`, so a moving `eest_ref` that advanced is detected). It also folds in the **source snapshot's** fingerprint, so rebuilding a `state_actor` datadir cascades into rebuilding the fixtures generated from it.
 
 The command exits non-zero if any target fails; successful targets are still left in place on partial failure. A final summary lists each target with `OK ` (built), `SKIP` (output_dir already populated), or `ERR ` (failed).

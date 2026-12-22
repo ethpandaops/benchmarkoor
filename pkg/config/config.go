@@ -153,6 +153,7 @@ type StateActorClientDefaults struct {
 	Fork       string  `yaml:"fork,omitempty" mapstructure:"fork"`
 	ChainID    *int64  `yaml:"chain_id,omitempty" mapstructure:"chain_id"`
 	GasLimit   *uint64 `yaml:"gas_limit,omitempty" mapstructure:"gas_limit"`
+	BaseFee    *uint64 `yaml:"base_fee,omitempty" mapstructure:"base_fee"`
 	Timestamp  *uint64 `yaml:"timestamp,omitempty" mapstructure:"timestamp"`
 	ExtraData  string  `yaml:"extra_data,omitempty" mapstructure:"extra_data"`
 	Archive    *bool   `yaml:"archive,omitempty" mapstructure:"archive"`
@@ -174,6 +175,7 @@ type StateActorTarget struct {
 	Fork       string  `yaml:"fork,omitempty" mapstructure:"fork"`
 	ChainID    *int64  `yaml:"chain_id,omitempty" mapstructure:"chain_id"`
 	GasLimit   *uint64 `yaml:"gas_limit,omitempty" mapstructure:"gas_limit"`
+	BaseFee    *uint64 `yaml:"base_fee,omitempty" mapstructure:"base_fee"`
 	Timestamp  *uint64 `yaml:"timestamp,omitempty" mapstructure:"timestamp"`
 	ExtraData  string  `yaml:"extra_data,omitempty" mapstructure:"extra_data"`
 	Archive    *bool   `yaml:"archive,omitempty" mapstructure:"archive"`
@@ -215,6 +217,10 @@ func (s *StateActorConfig) ResolveTarget(i int) StateActorTarget {
 
 	if t.GasLimit == nil {
 		t.GasLimit = g.GasLimit
+	}
+
+	if t.BaseFee == nil {
+		t.BaseFee = g.BaseFee
 	}
 
 	if t.Timestamp == nil {
